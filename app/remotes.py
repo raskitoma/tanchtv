@@ -78,24 +78,45 @@ class _TypingUnavailable(RemoteError):
 
 
 def _connection_error(exc):
+    from androidtvremote2 import CannotConnect, ConnectionClosed
     from pyatv import exceptions as atv_errors
 
     while exc is not None:
         message = str(exc).strip().lower()
-        if isinstance(exc, (OSError, _ConnectionUnavailable, atv_errors.ConnectionLostError,
-                            atv_errors.ConnectionFailedError, atv_errors.InvalidStateError,
+        if isinstance(exc, (NotImplementedError, atv_errors.CommandError, ValueError, TypeError, LookupError)):
+            return False
+        if isinstance(exc, (OSError, _ConnectionUnavailable, CannotConnect, ConnectionClosed,
+                            atv_errors.ConnectionLostError, atv_errors.ConnectionFailedError,
                             atv_errors.BlockedStateError, atv_errors.OperationTimeoutError)):
             return True
-        if not isinstance(exc, RemoteError) and (
-            not message or any(hint in message for hint in
-                               ("not connected", "connection closed", "connection lost", "socket.send()"))
-        ):
+        if not message and isinstance(exc, (AssertionError, RuntimeError)):
             return True
-        # Companion also uses ProtocolError for ordinary command rejections on older tvOS.
-        if isinstance(exc, atv_errors.ProtocolError) and "_hidc failed" not in message:
+        # Companion prefixes device rejections with "Command failed:".
+        if isinstance(exc, (RuntimeError, atv_errors.InvalidStateError, atv_errors.ProtocolError)) and (
+            not message.startswith("command failed:") and any(hint in message for hint in (
+                "not connected", "connection closed", "connection is closed", "connection lost",
+                "transport closed", "transport is closed", "socket closed", "socket.send()",
+                "failed to send", "connection has been lost",
+            ))
+        ):
             return True
         exc = exc.__cause__
     return False
+
+
+def remote_error_detail(exc, *, sensitive=False, credentials=()):
+    from pyatv import exceptions as atv_errors
+
+    if sensitive or isinstance(exc, (atv_errors.AuthenticationError, atv_errors.InvalidCredentialsError,
+                                     atv_errors.PairingError)):
+        return "[redacted]"
+    message = str(exc)
+    if any(word in message.lower() for word in ("credential", "password", "private key", "token")):
+        return "[redacted]"
+    for credential in credentials:
+        if isinstance(credential, str) and credential:
+            message = message.replace(credential, "[redacted]")
+    return " ".join(message.splitlines())[:200]
 
 
 def _pairing_action(fn):
@@ -111,6 +132,8 @@ def _pairing_action(fn):
 # ======================================================================================
 class BaseRemote:
     kind = ""
+    connect_timeout = 10
+    health_interval = 15
     unsupported: set[str] = set()      # keys this device type can't do
     pairing_help = ""
 
@@ -129,6 +152,7 @@ class BaseRemote:
         self._connection_lock = asyncio.Lock()
         self._attempts = 0
         self._retry_at = 0
+        self._force_retry_at = 0
         self._outage_since = time.monotonic()
         self._recovery_pending = False
         self._health_failures = 0
@@ -151,8 +175,8 @@ class BaseRemote:
 
     def _transition(self, state, reason):
         if self.state != state:
-            log.info("Remote port %s: %s → %s (%s, attempts=%d, elapsed=%.1fs)",
-                     self.port.get("id"), self.state, state, reason, self._attempts,
+            log.info("Remote port %s (%s): %s → %s (%s, attempts=%d, elapsed=%.1fs)",
+                     self.port.get("id"), self.kind, self.state, state, reason, self._attempts,
                      time.monotonic() - self._outage_since)
             self.state = state
 
@@ -170,7 +194,8 @@ class BaseRemote:
         if self._recovery_pending:
             self.reconnects += 1
         self._recovery_pending = False
-        self._attempts = self._retry_at = self._health_failures = 0
+        self._attempts = self._retry_at = self._force_retry_at = self._health_failures = 0
+        self.last_ok = time.time()
         self.error = ""
 
     def _can_connect(self):
@@ -178,25 +203,37 @@ class BaseRemote:
             "starting", "reconnecting", "unreachable", "disconnected"
         )
 
-    async def _reconnect(self):
+    async def _reconnect(self, *, force=False):
         # The supervisor and commands share this lock, including any outstanding send.
-        if not self._can_connect() or time.monotonic() < self._retry_at:
+        retry_at = self._force_retry_at if force else self._retry_at
+        if not self._can_connect() or time.monotonic() < retry_at:
             return
         if self.state == "starting":
             self._outage_since = time.monotonic()
         self._attempts += 1
         try:
-            async with asyncio.timeout(7):
+            async with asyncio.timeout(self.connect_timeout):
                 await self._close()
                 if await self._connect():
                     self._check_transport()
                     self._connected()
                     return
+        except asyncio.CancelledError:
+            try:
+                await self._close()
+            except Exception:
+                pass
+            raise
         except Exception as exc:
+            log.debug("Remote port %s (%s) reconnect failed: %s: %s",
+                      self.port.get("id"), self.kind, type(exc).__name__,
+                      remote_error_detail(exc, credentials=getattr(self, "creds", {}).values()))
             self.error = self._connect_error(exc)
             self._transition("unreachable", "connection attempt failed")
             backoff = 2 ** min(self._attempts - 1, 5)
-            self._retry_at = time.monotonic() + min(30, backoff + random.uniform(0, 0.25))
+            now = time.monotonic()
+            self._retry_at = now + min(30, backoff) + random.uniform(0, 0.25)
+            self._force_retry_at = now + 2
             try:
                 async with asyncio.timeout(1):
                     await self._close()
@@ -208,12 +245,13 @@ class BaseRemote:
 
     async def _loop(self):
         while not self._stopped:
-            self._wake.clear()
             async with self._connection_lock:
                 if self.state == "connected":
                     try:
                         async with asyncio.timeout(3):
                             await self._health_check()
+                    except _ConnectionUnavailable:
+                        self._dead("transport closed")
                     except Exception:
                         self._health_failures += 1
                         if self._health_failures >= 2:
@@ -222,8 +260,10 @@ class BaseRemote:
                         if self.state == "connected":
                             self.last_ok = time.time()
                             self._health_failures = 0
+                # Consume wakes from the health check before acting on the current state.
+                self._wake.clear()
                 await self._reconnect()
-            delay = max(0, self._retry_at - time.monotonic()) if self._can_connect() else 15
+            delay = max(0, self._retry_at - time.monotonic()) if self._can_connect() else self.health_interval
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=delay)
             except TimeoutError:
@@ -245,10 +285,12 @@ class BaseRemote:
         async with self._connection_lock:
             if self._stopped:
                 raise RemoteError("This remote was stopped.")
-            await self._reconnect()
+            await self._reconnect(force=True)
             self.require_connected()
             tried_send = False
             for attempt in range(2):
+                if self._stopped:
+                    raise RemoteError("This remote was stopped.")
                 sending = False
                 try:
                     self._check_transport()
@@ -265,7 +307,7 @@ class BaseRemote:
                         raise _ConnectionUnavailable("The remote connection is closed.",
                                                      attempted=tried_send) from None
                     tried_send = sending
-                    await self._reconnect()
+                    await self._reconnect(force=True)
                     try:
                         self.require_connected()
                     except _ConnectionUnavailable as unavailable:
@@ -329,7 +371,8 @@ class AdbMixin:
             keygen(str(key))
         signer = PythonRSASigner(Path(str(key) + ".pub").read_text(), key.read_text())
         self.adb = AdbDeviceTcpAsync(self.host, 5555, default_transport_timeout_s=9.0)
-        self.adb_state, self.adb_error = "awaiting_approval", ""
+        self.adb_state = "connecting" if (self.dir / "adb_ok").exists() else "awaiting_approval"
+        self.adb_error = ""
         try:
             if not await self.adb.connect(rsa_keys=[signer], auth_timeout_s=auth_timeout):
                 raise RemoteError("Choose “Allow” on the TV and try again.")
@@ -390,6 +433,7 @@ class AndroidTVRemote(BaseRemote):
         self.adb_enabled = bool(port.get("adb_enabled"))
         # ADB has an independent transport and backoff. Its health must not change the Shield state.
         self._adb_remote = FireTVRemote(port, data_dir, store)
+        self._adb_remote.kind = "adb"
 
     async def start(self):
         if self.host:
@@ -433,7 +477,10 @@ class AndroidTVRemote(BaseRemote):
 
     def _reconnect_task_done(self, task):
         if not task.cancelled():
-            task.exception()  # Retrieve unexpected errors without logging library exception text.
+            exc = task.exception()
+            if exc is not None:
+                log.warning("Remote port %s (%s) reconnect task failed: %s: %s",
+                            self.port.get("id"), self.kind, type(exc).__name__, remote_error_detail(exc))
             if self.atv._reconnect_task is task:
                 self._dead("Android TV reconnect task stopped")
 
@@ -545,6 +592,7 @@ class AndroidTVRemote(BaseRemote):
 # ======================================================================================
 class FireTVRemote(AdbMixin, BaseRemote):
     kind = "firetv"
+    _adb_pairing_task = None
     pairing_help = ("On the Fire TV: Settings → My Fire TV → Developer options → turn on “ADB debugging”. "
                     "(No Developer options? Settings → My Fire TV → About → select the device name 7 times.) "
                     "Then press “Connect” here and choose “Allow” on the TV — tick “Always allow from this computer”.")
@@ -557,6 +605,9 @@ class FireTVRemote(AdbMixin, BaseRemote):
         await super().start()
 
     async def _close(self):
+        if self._adb_pairing_task is not None:
+            self._adb_pairing_task.cancel()
+            await asyncio.gather(self._adb_pairing_task, return_exceptions=True)
         await self.adb_close()
 
     async def _connect(self):
@@ -579,21 +630,42 @@ class FireTVRemote(AdbMixin, BaseRemote):
         self._check_transport()
         result = await self.adb.shell("echo ok", timeout_s=2)
         if result.strip() != "ok":
-            raise _ConnectionUnavailable("The ADB health check failed.")
+            raise RemoteError("The ADB health check failed.")
 
-    @_pairing_action
     async def adb_connect(self, auth_timeout=60):
-        if not self.host:
-            raise RemoteError("Set the device address first.")
-        self.state, self.error = "pairing", ""
+        async with self._connection_lock:
+            if self._stopped:
+                raise RemoteError("This remote was stopped.")
+            if not self.host:
+                raise RemoteError("Set the device address first.")
+            if self._adb_pairing_task is not None:
+                raise RemoteError("Pairing is in progress.")
+            self.state, self.error = "pairing", ""
+            task = self._adb_pairing_task = asyncio.create_task(self._pair_adb(auth_timeout))
+        try:
+            await task
+            async with self._connection_lock:
+                if self._stopped:
+                    raise RemoteError("This remote was stopped.")
+                self._connected()
+                self.poke()
+        except (Exception, asyncio.CancelledError) as exc:
+            async with self._connection_lock:
+                if not self._stopped:
+                    self.state = "needs_pairing"
+                    if isinstance(exc, RemoteError):
+                        self.error = str(exc)
+                    await self.adb_close()
+            raise
+        finally:
+            self._adb_pairing_task = None
+
+    async def _pair_adb(self, auth_timeout):
         try:
             await self.adb_close()
             await self._open_adb(auth_timeout)
         except Exception as exc:
-            self.state, self.error = "needs_pairing", self._connect_error(exc)
-            raise RemoteError(self.error) from None
-        self._connected()
-        self.poke()
+            raise RemoteError(self._connect_error(exc)) from None
 
     async def pair_start(self):
         await self.adb_connect()
@@ -615,6 +687,8 @@ class FireTVRemote(AdbMixin, BaseRemote):
 # ======================================================================================
 class AppleTVRemote(BaseRemote):
     kind = "appletv"
+    connect_timeout = 30
+    health_interval = 45
     unsupported = {"VOLUME_MUTE", "SEARCH", "DEL", "ENTER", "CAPTIONS", "PROG_RED", "PROG_GREEN", "PROG_YELLOW", "PROG_BLUE", "INFO"}
     pairing_help = ("Press “Start pairing”: a 4-digit PIN appears on the Apple TV (you'll see it in the picture). Type it here. "
                     "Apple TV may ask twice (AirPlay, then Companion) — just enter each PIN.")
@@ -743,7 +817,7 @@ class AppleTVRemote(BaseRemote):
     async def _health_check(self):
         self._check_transport()
         companion = self._companion()
-        if companion is not None:
+        if companion is not None and self._power_state() is not False:
             await companion.app_list()
         # pyatv sends its own heartbeats on native MRP and AirPlay.
 

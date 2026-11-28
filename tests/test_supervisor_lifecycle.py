@@ -408,3 +408,30 @@ async def test_BUG_send_does_not_retry_after_stop(tmp_path):
     await stop_task
 
     assert drv.send_calls == 1, f"Expected 1 send call before stop, got {drv.send_calls} (retried after stop!)"
+
+
+async def test_key_can_bypass_capped_background_backoff(monkeypatch, tmp_path, fake_clock):
+    monkeypatch.setattr(remotes.random, "uniform", lambda a, b: 0.25)
+    drv = _make_stub(tmp_path)
+
+    def offline(_):
+        raise OSError("offline")
+
+    drv.connect_behavior = offline
+    for _ in range(6):
+        await drv._reconnect()
+        if drv.connect_calls < 6:
+            fake_clock.advance(drv._retry_at - fake_clock.monotonic())
+    assert drv._retry_at - fake_clock.monotonic() == pytest.approx(30.25)
+
+    drv.connect_behavior = lambda _: True
+    fake_clock.advance(1.9)
+    with pytest.raises(remotes.RemoteError):
+        await drv.key("HOME")
+    assert drv.connect_calls == 6
+
+    fake_clock.advance(0.2)
+    await drv._reconnect()
+    assert drv.connect_calls == 6
+    assert await drv.key("HOME") == "stub"
+    assert drv.connect_calls == 7

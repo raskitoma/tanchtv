@@ -382,3 +382,19 @@ async def test_BUG_appletv_companion_command_rejection_should_not_kill_connectio
 
     assert get_connects() == 1, "App rejection should NOT tear down and reconnect a healthy session"
     assert drv.reconnects == 0
+
+
+async def test_appletv_standby_health_check_only_checks_transport(monkeypatch, tmp_path):
+    facade = FakePyAtvFacade(power_state=PowerState.Off)
+    _patch_pyatv(monkeypatch, [facade])
+    drv, _ = _make_appletv(tmp_path)
+    await drv._reconnect()
+    assert drv.health_interval >= 45
+
+    await drv._health_check()
+    assert facade.companion_api.app_list_calls == 0
+    drv.atv = None
+    with pytest.raises(remotes._ConnectionUnavailable):
+        await drv._health_check()
+    drv.atv = facade
+    await drv.stop()

@@ -326,3 +326,28 @@ async def test_firetv_adb_periodic_health_check_and_retry_once(monkeypatch, tmp_
         assert len(adb_devices) >= 3
     finally:
         await drv.stop()
+
+
+async def test_firetv_adb_approval_releases_lock_and_stop_cancels_wait(monkeypatch, tmp_path):
+    drv = remotes.FireTVRemote({"id": 1, "host": "10.0.0.5"}, tmp_path, lambda _: None)
+    entered = asyncio.Event()
+
+    async def wait_for_approval(auth_timeout):
+        drv.adb = FakeAdbDevice(drv.host)
+        entered.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(drv, "_open_adb", wait_for_approval)
+    pairing = asyncio.create_task(drv.adb_connect())
+    await asyncio.wait_for(entered.wait(), 1)
+    try:
+        with pytest.raises(remotes.RemoteError, match="Pairing is in progress"):
+            await asyncio.wait_for(drv.key("HOME"), 1)
+        await asyncio.wait_for(drv.stop(), 1)
+        assert drv.adb is None
+        with pytest.raises(asyncio.CancelledError):
+            await pairing
+    finally:
+        if not pairing.done():
+            pairing.cancel()
+            await asyncio.gather(pairing, return_exceptions=True)

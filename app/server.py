@@ -42,7 +42,7 @@ from webauthn.helpers.structs import (
 
 from db import DB, hash_password, verify_password, db_path
 from ports import build_go2rtc_yaml, list_capture_devices, stream_names
-from remotes import APPS, KEYS, KINDS, RemoteError, Remotes
+from remotes import APPS, KEYS, KINDS, RemoteError, Remotes, remote_error_detail
 
 log = logging.getLogger("tanchtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -913,7 +913,7 @@ async def port_status(request):
     return web.json_response({**(drv.status(is_admin(u)) if drv else {"remote": "error"}), **sig})
 
 
-async def _drv_call(request, fn):
+async def _drv_call(request, fn, *, sensitive=False):
     p = req_port(request)
     if not p:
         return jerr("No such port", 404)
@@ -925,7 +925,8 @@ async def _drv_call(request, fn):
     except RemoteError as e:
         return jerr(str(e).strip() or "The remote command failed.", 503)
     except Exception as e:  # noqa: BLE001
-        log.warning("remote call failed on port %s: %s", p["id"], type(e).__name__)
+        log.warning("remote call failed on port %s: %s: %s", p["id"], type(e).__name__,
+                    remote_error_detail(e, sensitive=sensitive, credentials=getattr(drv, "creds", {}).values()))
         return jerr("The remote command failed.", 503)
     return web.json_response({"ok": True, "via": via})
 
@@ -954,7 +955,7 @@ async def port_text(request):
     t = str((await body(request)).get("text", ""))[:500]
     if not t:
         return jerr("empty")
-    return await _drv_call(request, lambda drv: drv.text(t))
+    return await _drv_call(request, lambda drv: drv.text(t), sensitive=True)
 
 
 @routes.post("/api/ports/{pid}/app")
@@ -1441,11 +1442,13 @@ async def _socket_key(app, v, ws, d):
     Keys from one page run in order; each gets an ack so the page can report errors."""
     seq = d.get("seq")
     err = None
+    pid = d.get("port")
+    pid = pid if isinstance(pid, int) else None
+    drv = None
     try:
         u = app["db"].user(v["user_id"]) if v["user_id"] else None
         parsed = parse_key(d)
-        pid = d.get("port")
-        drv = app["remotes"].get(pid) if isinstance(pid, int) else None
+        drv = app["remotes"].get(pid) if pid is not None else None
         if not u or u.get("disabled"):
             err = "Signed out."
         elif not can_control(u):
@@ -1460,7 +1463,8 @@ async def _socket_key(app, v, ws, d):
     except RemoteError as e:
         err = str(e).strip() or "The remote command failed."
     except Exception as e:  # noqa: BLE001
-        log.warning("socket key failed: %s", type(e).__name__)
+        log.warning("socket key failed on port %s: %s: %s", pid, type(e).__name__,
+                    remote_error_detail(e, credentials=getattr(drv, "creds", {}).values()))
         err = "The remote command failed."
     if seq is not None and not ws.closed:
         try:

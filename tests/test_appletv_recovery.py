@@ -398,3 +398,25 @@ async def test_appletv_standby_health_check_only_checks_transport(monkeypatch, t
         await drv._health_check()
     drv.atv = facade
     await drv.stop()
+
+
+
+@pytest.mark.parametrize("error", [TimeoutError, atv_errors.OperationTimeoutError])
+async def test_appletv_command_timeout_is_not_replayed(monkeypatch, tmp_path, error):
+    f1 = FakePyAtvFacade()
+    f1.mrp_rc.errors["up"] = error("no response")
+    f2 = FakePyAtvFacade()
+    _, get_connects = _patch_pyatv(monkeypatch, [f1, f2])
+    drv, _ = _make_appletv(tmp_path)
+    await drv._reconnect()
+
+    with pytest.raises(remotes.RemoteError, match="^The command timed out; try again$"):
+        await drv.key("DPAD_UP")
+    assert drv.state == "reconnecting"
+    assert len(f1.mrp_rc.calls) == 1
+    await drv._reconnect()
+    assert drv.state == "connected"
+    assert get_connects() == 2
+    assert f1.closed
+    assert f2.mrp_rc.calls == []
+    await drv.stop()

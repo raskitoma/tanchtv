@@ -80,7 +80,7 @@ def _make_stub(tmp_path, host="10.0.0.5"):
 # (c) Retry exhaustion, clean RemoteError, exponential backoff cap + reset on success
 # --------------------------------------------------------------------------------------
 async def test_retry_exhaustion_and_exponential_backoff_cap_and_reset(monkeypatch, tmp_path, fake_clock):
-    """(c) Failed reconnects grow backoff 1->2->4->8->16->30, cap at 30s, return clean RemoteError, reset on success."""
+    """(c) Failed reconnects grow backoff 1->2->4->8->16->30, cap at 30s, return clean RemoteError, reset after a stable connection."""
     monkeypatch.setattr(remotes.random, "uniform", lambda a, b: 0.0)
     drv = _make_stub(tmp_path)
     drv.connect_behavior = lambda n: (_ for _ in ()).throw(OSError("network unreachable"))
@@ -106,14 +106,22 @@ async def test_retry_exhaustion_and_exponential_backoff_cap_and_reset(monkeypatc
         assert drv.state == "unreachable"
         assert drv._retry_at - fake_clock.monotonic() == pytest.approx(expected)
 
-    # Now recovery succeeds -> attempts & retry_at reset to 0.
+    # Recovery clears the pending retry while preserving the backoff history.
     drv.connect_behavior = lambda n: True
     fake_clock.advance(31.0)
     await drv._reconnect()
     assert drv.state == "connected"
-    assert drv._attempts == 0
+    assert drv._attempts == 8
     assert drv._retry_at == 0
     assert drv.error == ""
+    fake_clock.advance(59)
+    drv._reset_backoff_if_stable()
+    assert drv._attempts == 8
+    fake_clock.advance(1)
+    drv._dead("dropped after a stable connection")
+    assert drv._attempts == 0
+    await drv._reconnect()
+    assert drv.state == "connected"
     await drv.stop()
 
 
@@ -435,3 +443,25 @@ async def test_key_can_bypass_capped_background_backoff(monkeypatch, tmp_path, f
     assert drv.connect_calls == 6
     assert await drv.key("HOME") == "stub"
     assert drv.connect_calls == 7
+
+
+async def test_short_lived_connections_increase_backoff(monkeypatch, tmp_path, fake_clock):
+    monkeypatch.setattr(remotes.random, "uniform", lambda a, b: 0.0)
+    drv = _make_stub(tmp_path)
+    await drv._reconnect()
+    drv._dead("first drop")
+    await drv._reconnect()
+    assert drv.connect_calls == 2
+
+    for delay in (1, 2, 4):
+        drv._dead("dropped again")
+        assert drv.status(admin=True)["retry_in"] == delay
+        connects = drv.connect_calls
+        await drv._reconnect()
+        await drv._reconnect(force=True)
+        assert drv.connect_calls == connects
+        fake_clock.advance(delay)
+        await drv._reconnect()
+        assert drv.state == "connected"
+        assert drv.connect_calls == connects + 1
+    await drv.stop()

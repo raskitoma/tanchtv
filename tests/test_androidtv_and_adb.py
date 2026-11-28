@@ -277,7 +277,7 @@ async def test_BUG_shield_real_androidtvremote2_connection_closed_message_not_re
     await drv.stop()
 
 
-async def test_firetv_adb_periodic_health_check_and_retry_once(monkeypatch, tmp_path):
+async def test_firetv_adb_periodic_health_check_and_retry_once(monkeypatch, tmp_path, fake_clock):
     """Fire TV / AdbMixin: periodic 'echo ok' health check detects dead ADB and reconnects; shell retries once."""
     adb_devices: list[FakeAdbDevice] = []
     state = {"health_fail": False, "shell_fail": True}
@@ -294,7 +294,14 @@ async def test_firetv_adb_periodic_health_check_and_retry_once(monkeypatch, tmp_
 
     _patch_adb(monkeypatch, adb_devices, shell_handler=shell_handler)
     orig_wait_for = asyncio.wait_for
-    monkeypatch.setattr(remotes.asyncio, "wait_for", lambda aw, timeout: orig_wait_for(aw, timeout=min(timeout, 0.005)))
+    async def fast_wait_for(aw, timeout):
+        try:
+            return await orig_wait_for(aw, timeout=min(timeout, 0.005))
+        except TimeoutError:
+            fake_clock.advance(timeout)
+            raise
+
+    monkeypatch.setattr(remotes.asyncio, "wait_for", fast_wait_for)
 
     drv = remotes.FireTVRemote({"id": 5, "kind": "firetv", "host": "192.168.1.55"}, tmp_path / "ftv5", lambda _: None)
     (drv.dir / "adb_ok").touch()
@@ -351,3 +358,55 @@ async def test_firetv_adb_approval_releases_lock_and_stop_cancels_wait(monkeypat
         if not pairing.done():
             pairing.cancel()
             await asyncio.gather(pairing, return_exceptions=True)
+
+
+async def test_firetv_rejected_key_waits_for_pairing(monkeypatch, tmp_path, fake_clock):
+    devices = []
+    _patch_adb(monkeypatch, devices)
+    drv = remotes.FireTVRemote({"host": "192.168.1.55"}, tmp_path, lambda _: None)
+    (drv.dir / "adb_ok").touch()
+    await drv._reconnect()
+    drv._dead("lost connection")
+
+    async def rejected_key(self, *, rsa_keys, auth_timeout_s, auth_callback):
+        auth_callback(self)
+        raise TimeoutError("waiting for TV approval")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeAdbDevice, "connect", rejected_key)
+        await drv._reconnect()
+        assert drv.state == "needs_pairing"
+        assert "Allow" in drv.error
+        assert drv.adb is None
+        assert not (drv.dir / "adb_ok").exists()
+        fake_clock.advance(60)
+        await drv._reconnect()
+        with pytest.raises(remotes.RemoteError, match="isn't paired"):
+            await drv.key("HOME")
+        assert len(devices) == 2
+
+    assert await drv.pair_start() == {"done": True}
+    assert drv.state == "connected"
+    assert (drv.dir / "adb_ok").exists()
+    await drv.stop()
+
+
+async def test_firetv_adb_command_timeout_is_not_replayed(monkeypatch, tmp_path):
+    from adb_shell.exceptions import AdbTimeoutError
+
+    def timeout(cmd):
+        raise AdbTimeoutError("no response")
+
+    devices = []
+    _patch_adb(monkeypatch, devices, shell_handler=timeout)
+    drv = remotes.FireTVRemote({"host": "192.168.1.55"}, tmp_path, lambda _: None)
+    (drv.dir / "adb_ok").touch()
+    await drv._reconnect()
+    with pytest.raises(remotes.RemoteError, match="^The command timed out; try again$"):
+        await drv.key("HOME")
+    assert drv.state == "reconnecting"
+    await drv._reconnect()
+    assert drv.state == "connected"
+    assert devices[0].shell_calls == ["input keyevent KEYCODE_HOME"]
+    assert devices[1].shell_calls == []
+    await drv.stop()

@@ -498,7 +498,7 @@ class FakeAdbDevice:
         self.connect_result: bool | Exception = True
         self.shell_handler = None
 
-    async def connect(self, rsa_keys=None, auth_timeout_s=None):
+    async def connect(self, rsa_keys=None, auth_timeout_s=None, auth_callback=None):
         self.connect_calls += 1
         if isinstance(self.connect_result, Exception):
             raise self.connect_result

@@ -77,6 +77,21 @@ class _TypingUnavailable(RemoteError):
     """Android TV could not accept text over the input method."""
 
 
+class _AdbApprovalRequired(RemoteError):
+    """The TV requires explicit ADB authorization."""
+
+
+def _command_timeout(exc):
+    from adb_shell.exceptions import AdbTimeoutError
+    from pyatv.exceptions import OperationTimeoutError
+
+    while exc is not None:
+        if isinstance(exc, (TimeoutError, OperationTimeoutError, AdbTimeoutError)):
+            return True
+        exc = exc.__cause__
+    return False
+
+
 def _connection_error(exc):
     from androidtvremote2 import CannotConnect, ConnectionClosed
     from pyatv import exceptions as atv_errors
@@ -134,6 +149,7 @@ class BaseRemote:
     kind = ""
     connect_timeout = 10
     health_interval = 15
+    stable_connection_seconds = 60
     unsupported: set[str] = set()      # keys this device type can't do
     pairing_help = ""
 
@@ -151,6 +167,7 @@ class BaseRemote:
 
         self._connection_lock = asyncio.Lock()
         self._attempts = 0
+        self._connected_at = None
         self._retry_at = 0
         self._force_retry_at = 0
         self._outage_since = time.monotonic()
@@ -183,6 +200,9 @@ class BaseRemote:
     def _dead(self, reason):
         if self._stopped or self.state != "connected":
             return
+        self._reset_backoff_if_stable()
+        if self._attempts:
+            self._retry_at = self._force_retry_at = self._backoff_deadline()
         self._outage_since = time.monotonic()
         self._recovery_pending = True
         self.error = "The remote connection was lost."
@@ -194,9 +214,19 @@ class BaseRemote:
         if self._recovery_pending:
             self.reconnects += 1
         self._recovery_pending = False
-        self._attempts = self._retry_at = self._force_retry_at = self._health_failures = 0
+        self._connected_at = time.monotonic()
+        self._retry_at = self._force_retry_at = self._health_failures = 0
         self.last_ok = time.time()
         self.error = ""
+
+    def _reset_backoff_if_stable(self):
+        if (self._connected_at is not None
+                and time.monotonic() - self._connected_at >= self.stable_connection_seconds):
+            self._attempts = 0
+
+    def _backoff_deadline(self):
+        backoff = min(30, 2 ** min(self._attempts - 1, 5))
+        return time.monotonic() + backoff + random.uniform(0, 0.25)
 
     def _can_connect(self):
         return not self._stopped and self.host and self.state in (
@@ -208,7 +238,8 @@ class BaseRemote:
         retry_at = self._force_retry_at if force else self._retry_at
         if not self._can_connect() or time.monotonic() < retry_at:
             return
-        if self.state == "starting":
+        starting = self.state == "starting"
+        if starting:
             self._outage_since = time.monotonic()
         self._attempts += 1
         try:
@@ -216,6 +247,9 @@ class BaseRemote:
                 await self._close()
                 if await self._connect():
                     self._check_transport()
+                    # A successful startup leaves the first reconnect immediate.
+                    if starting:
+                        self._attempts -= 1
                     self._connected()
                     return
         except asyncio.CancelledError:
@@ -230,10 +264,8 @@ class BaseRemote:
                       remote_error_detail(exc, credentials=getattr(self, "creds", {}).values()))
             self.error = self._connect_error(exc)
             self._transition("unreachable", "connection attempt failed")
-            backoff = 2 ** min(self._attempts - 1, 5)
-            now = time.monotonic()
-            self._retry_at = now + min(30, backoff) + random.uniform(0, 0.25)
-            self._force_retry_at = now + 2
+            self._retry_at = self._backoff_deadline()
+            self._force_retry_at = time.monotonic() + 2
             try:
                 async with asyncio.timeout(1):
                     await self._close()
@@ -258,6 +290,7 @@ class BaseRemote:
                             self._dead("health checks failed")
                     else:
                         if self.state == "connected":
+                            self._reset_backoff_if_stable()
                             self.last_ok = time.time()
                             self._health_failures = 0
                 # Consume wakes from the health check before acting on the current state.
@@ -298,6 +331,9 @@ class BaseRemote:
                     async with asyncio.timeout(10):
                         result = await command()
                 except Exception as exc:
+                    if sending and _command_timeout(exc):
+                        self._dead("command timed out")
+                        raise RemoteError("The command timed out; try again") from None
                     if not _connection_error(exc):
                         raise
                     self._dead("command lost its connection")
@@ -365,6 +401,7 @@ class AdbMixin:
         from adb_shell.adb_device_async import AdbDeviceTcpAsync
         from adb_shell.auth.keygen import keygen
         from adb_shell.auth.sign_pythonrsa import PythonRSASigner
+        from adb_shell.exceptions import DeviceAuthError
 
         key = self.dir / "adbkey"
         if not key.exists():
@@ -373,18 +410,28 @@ class AdbMixin:
         self.adb = AdbDeviceTcpAsync(self.host, 5555, default_transport_timeout_s=9.0)
         self.adb_state = "connecting" if (self.dir / "adb_ok").exists() else "awaiting_approval"
         self.adb_error = ""
+        approval_requested = False
+
+        def request_approval(_):
+            nonlocal approval_requested
+            approval_requested = True
+
         try:
-            if not await self.adb.connect(rsa_keys=[signer], auth_timeout_s=auth_timeout):
-                raise RemoteError("Choose “Allow” on the TV and try again.")
+            if not await self.adb.connect(rsa_keys=[signer], auth_timeout_s=auth_timeout,
+                                          auth_callback=request_approval):
+                raise DeviceAuthError("ADB approval required.")
             (self.dir / "adb_ok").touch()
         except Exception as exc:
-            self.adb_error = (
-                "Turn on ADB debugging on the TV." if isinstance(exc, ConnectionRefusedError)
-                else "Could not connect over ADB. Check debugging and approve TanchTV on the TV."
-            )
+            if approval_requested or isinstance(exc, DeviceAuthError):
+                error = _AdbApprovalRequired("Choose “Allow” on the TV and try again.")
+            elif isinstance(exc, ConnectionRefusedError):
+                error = RemoteError("Turn on ADB debugging on the TV.")
+            else:
+                error = RemoteError("Could not connect over ADB. Check debugging and approve TanchTV on the TV.")
             await self.adb_close()
             self.adb_state = "error"
-            raise RemoteError(self.adb_error) from exc
+            self.adb_error = str(error)
+            raise error from exc
         self.adb_state = "connected"
 
     async def adb_close(self):
@@ -402,8 +449,8 @@ class AdbMixin:
                 return await self.adb.shell(cmd, timeout_s=9)
             except AdbCommandFailureException:
                 raise RemoteError("The TV rejected the ADB command.") from None
-            except Exception:
-                raise _ConnectionUnavailable("The ADB connection was lost.") from None
+            except Exception as exc:
+                raise _ConnectionUnavailable("The ADB connection was lost.") from exc
 
         return await self._send(send, replay=replay)
 
@@ -546,7 +593,7 @@ class AndroidTVRemote(BaseRemote):
             try:
                 self.atv.send_text(text)
             except Exception as exc:
-                if _connection_error(exc):
+                if _command_timeout(exc) or _connection_error(exc):
                     raise
                 raise _TypingUnavailable("Typing needs a text field selected on the TV.") from None
             return "remote"
@@ -614,7 +661,13 @@ class FireTVRemote(AdbMixin, BaseRemote):
         if not (self.dir / "adb_ok").exists():
             self._transition("needs_pairing", "ADB approval required")
             return False
-        await self._open_adb(auth_timeout=6)
+        try:
+            await self._open_adb(auth_timeout=6)
+        except _AdbApprovalRequired as exc:
+            (self.dir / "adb_ok").unlink(missing_ok=True)
+            self.error = str(exc)
+            self._transition("needs_pairing", "ADB approval required")
+            return False
         return True
 
     def _connect_error(self, exc):
@@ -917,6 +970,8 @@ class AppleTVRemote(BaseRemote):
                 await pw.turn_off()
                 return
             except Exception as e:  # noqa: BLE001
+                if _command_timeout(e):
+                    raise
                 self._check_transport()
                 if _connection_error(e):
                     raise
@@ -940,6 +995,8 @@ class AppleTVRemote(BaseRemote):
                 await pw.turn_on()
                 break
             except Exception as e:  # noqa: BLE001
+                if _command_timeout(e):
+                    raise
                 self._check_transport()
                 if _connection_error(e):
                     raise
@@ -951,6 +1008,8 @@ class AppleTVRemote(BaseRemote):
                 await rc.home()
                 return
             except Exception as e:  # noqa: BLE001
+                if _command_timeout(e):
+                    raise
                 self._check_transport()
                 if _connection_error(e):
                     raise
@@ -969,7 +1028,8 @@ class AppleTVRemote(BaseRemote):
             try:
                 return await self._key(mrp or rc, key, direction, InputAction)
             except Exception as exc:
-                if power or key == "SETTINGS" or isinstance(exc, RemoteError) or mrp is None or _connection_error(exc):
+                if (power or key == "SETTINGS" or isinstance(exc, RemoteError) or mrp is None
+                        or _command_timeout(exc) or _connection_error(exc)):
                     raise
                 self._check_transport()
                 return await self._key(rc, key, direction, InputAction)
@@ -1012,6 +1072,8 @@ class AppleTVRemote(BaseRemote):
             try:
                 await self.atv.keyboard.text_set(text)
             except Exception as exc:
+                if _command_timeout(exc):
+                    raise
                 self._check_transport()
                 if _connection_error(exc):
                     raise

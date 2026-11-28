@@ -19,3 +19,5 @@ venv/
 Thumbs.db
 *.bak
 *.log
+__pycache__/
+.pytest_cache/

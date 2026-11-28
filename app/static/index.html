@@ -1636,7 +1636,7 @@ if (uiMode === 'remote') {
 
 // ================= status =================
 const REMOTE_TXT = { connected: ['ok', 'Remote: connected'], starting: ['warn', 'Remote: connecting…'],
-  unreachable: ['bad', 'Remote: device unreachable'], needs_pairing: ['warn', 'Remote: not paired'],
+  reconnecting: ['bad', 'Remote: reconnecting…'], unreachable: ['bad', 'Remote: device unreachable'], needs_pairing: ['warn', 'Remote: not paired'],
   pairing: ['warn', 'Remote: pairing…'], no_host: ['bad', 'Remote: no device address'], error: ['bad', 'Remote: error'] };
 const ADB_TXT = { off: ['', 'ADB: off'], connecting: ['warn', 'ADB: connecting…'], awaiting_approval: ['warn', 'ADB: accept on TV'],
   connected: ['ok', 'ADB: connected'], error: ['bad', 'ADB: unavailable'] };
@@ -1936,7 +1936,7 @@ $('vlcBody').addEventListener('click', async e => {
 });
 
 // ================= Settings → Ports (admin) =================
-const STATE_TXT = { connected: ['ok', 'connected'], starting: ['warn', 'connecting…'], unreachable: ['off', 'unreachable'],
+const STATE_TXT = { connected: ['ok', 'connected'], starting: ['warn', 'connecting…'], reconnecting: ['off', 'reconnecting…'], unreachable: ['off', 'unreachable'],
   needs_pairing: ['warn', 'not paired'], pairing: ['warn', 'pairing…'], no_host: ['off', 'no address'], error: ['off', 'error'] };
 let adminPorts = [], devices = [], kinds = {}, portsTID = 0, editingPort = null;
 

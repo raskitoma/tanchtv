@@ -923,10 +923,10 @@ async def _drv_call(request, fn):
     try:
         via = await fn(drv)
     except RemoteError as e:
-        return jerr(str(e), 503)
+        return jerr(str(e).strip() or "The remote command failed.", 503)
     except Exception as e:  # noqa: BLE001
-        log.warning("remote call failed on port %s: %s", p["id"], e)
-        return jerr(f"{type(e).__name__}: {e}", 503)
+        log.warning("remote call failed on port %s: %s", p["id"], type(e).__name__)
+        return jerr("The remote command failed.", 503)
     return web.json_response({"ok": True, "via": via})
 
 
@@ -1458,10 +1458,10 @@ async def _socket_key(app, v, ws, d):
             async with v["keylock"]:
                 await drv.key(*parsed)
     except RemoteError as e:
-        err = str(e)
+        err = str(e).strip() or "The remote command failed."
     except Exception as e:  # noqa: BLE001
-        log.warning("socket key failed: %s", e)
-        err = f"{type(e).__name__}: {e}"
+        log.warning("socket key failed: %s", type(e).__name__)
+        err = "The remote command failed."
     if seq is not None and not ws.closed:
         try:
             await ws.send_json({"type": "keyack", "seq": seq, "ok": err is None, **({"error": err} if err else {})})

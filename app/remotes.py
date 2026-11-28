@@ -16,7 +16,10 @@ the web UI and API don't care which kind of device is on a port.
 import asyncio
 import json
 import logging
+import random
 import shlex
+import time
+from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
 
@@ -62,6 +65,49 @@ class RemoteError(Exception):
     """Something the user should see (not reachable, not supported, wrong code…)."""
 
 
+class _ConnectionUnavailable(RemoteError):
+    """A transport is unavailable and another transport can be tried."""
+
+    def __init__(self, message, *, attempted=False):
+        super().__init__(message)
+        self.attempted = attempted
+
+
+class _TypingUnavailable(RemoteError):
+    """Android TV could not accept text over the input method."""
+
+
+def _connection_error(exc):
+    from pyatv import exceptions as atv_errors
+
+    while exc is not None:
+        message = str(exc).strip().lower()
+        if isinstance(exc, (OSError, _ConnectionUnavailable, atv_errors.ConnectionLostError,
+                            atv_errors.ConnectionFailedError, atv_errors.InvalidStateError,
+                            atv_errors.BlockedStateError, atv_errors.OperationTimeoutError)):
+            return True
+        if not isinstance(exc, RemoteError) and (
+            not message or any(hint in message for hint in
+                               ("not connected", "connection closed", "connection lost", "socket.send()"))
+        ):
+            return True
+        # Companion also uses ProtocolError for ordinary command rejections on older tvOS.
+        if isinstance(exc, atv_errors.ProtocolError) and "_hidc failed" not in message:
+            return True
+        exc = exc.__cause__
+    return False
+
+
+def _pairing_action(fn):
+    @wraps(fn)
+    async def run(self, *args, **kwargs):
+        async with self._connection_lock:
+            if self._stopped:
+                raise RemoteError("This remote was stopped.")
+            return await fn(self, *args, **kwargs)
+    return run
+
+
 # ======================================================================================
 class BaseRemote:
     kind = ""
@@ -80,7 +126,15 @@ class BaseRemote:
         self._wake = asyncio.Event()
         self._stopped = False
 
-    # lifecycle
+        self._connection_lock = asyncio.Lock()
+        self._attempts = 0
+        self._retry_at = 0
+        self._outage_since = time.monotonic()
+        self._recovery_pending = False
+        self._health_failures = 0
+        self.last_ok = None
+        self.reconnects = 0
+
     async def start(self):
         self._task = asyncio.create_task(self._loop())
 
@@ -88,31 +142,138 @@ class BaseRemote:
         self._stopped = True
         if self._task:
             self._task.cancel()
-        await self._close()
+            await asyncio.gather(self._task, return_exceptions=True)
+        async with self._connection_lock:
+            await self._close()
 
     async def _close(self):
         pass
 
+    def _transition(self, state, reason):
+        if self.state != state:
+            log.info("Remote port %s: %s → %s (%s, attempts=%d, elapsed=%.1fs)",
+                     self.port.get("id"), self.state, state, reason, self._attempts,
+                     time.monotonic() - self._outage_since)
+            self.state = state
+
+    def _dead(self, reason):
+        if self._stopped or self.state != "connected":
+            return
+        self._outage_since = time.monotonic()
+        self._recovery_pending = True
+        self.error = "The remote connection was lost."
+        self._transition("reconnecting", reason)
+        self.poke()
+
+    def _connected(self):
+        self._transition("connected", "connection ready")
+        if self._recovery_pending:
+            self.reconnects += 1
+        self._recovery_pending = False
+        self._attempts = self._retry_at = self._health_failures = 0
+        self.error = ""
+
+    def _can_connect(self):
+        return not self._stopped and self.host and self.state in (
+            "starting", "reconnecting", "unreachable", "disconnected"
+        )
+
+    async def _reconnect(self):
+        # The supervisor and commands share this lock, including any outstanding send.
+        if not self._can_connect() or time.monotonic() < self._retry_at:
+            return
+        if self.state == "starting":
+            self._outage_since = time.monotonic()
+        self._attempts += 1
+        try:
+            async with asyncio.timeout(7):
+                await self._close()
+                if await self._connect():
+                    self._check_transport()
+                    self._connected()
+                    return
+        except Exception as exc:
+            self.error = self._connect_error(exc)
+            self._transition("unreachable", "connection attempt failed")
+            backoff = 2 ** min(self._attempts - 1, 5)
+            self._retry_at = time.monotonic() + min(30, backoff + random.uniform(0, 0.25))
+            try:
+                async with asyncio.timeout(1):
+                    await self._close()
+            except Exception:
+                pass
+
+    def _connect_error(self, exc):
+        return "Could not connect to the remote (" + type(exc).__name__ + ")."
+
     async def _loop(self):
         while not self._stopped:
-            if self.host and self.state in ("starting", "unreachable", "disconnected"):
-                try:
-                    await self._connect()
-                except RemoteError as e:
-                    self.error = str(e)
-                except Exception as e:  # noqa: BLE001
-                    self.state, self.error = "unreachable", f"{type(e).__name__}: {e}"
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=15)
-            except asyncio.TimeoutError:
-                pass
             self._wake.clear()
+            async with self._connection_lock:
+                if self.state == "connected":
+                    try:
+                        async with asyncio.timeout(3):
+                            await self._health_check()
+                    except Exception:
+                        self._health_failures += 1
+                        if self._health_failures >= 2:
+                            self._dead("health checks failed")
+                    else:
+                        if self.state == "connected":
+                            self.last_ok = time.time()
+                            self._health_failures = 0
+                await self._reconnect()
+            delay = max(0, self._retry_at - time.monotonic()) if self._can_connect() else 15
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=delay)
+            except TimeoutError:
+                pass
 
     def poke(self):
         self._wake.set()
 
     async def _connect(self):
         raise NotImplementedError
+
+    def _check_transport(self):
+        pass
+
+    async def _health_check(self):
+        self._check_transport()
+
+    async def _send(self, command, *, replay=True):
+        async with self._connection_lock:
+            if self._stopped:
+                raise RemoteError("This remote was stopped.")
+            await self._reconnect()
+            self.require_connected()
+            tried_send = False
+            for attempt in range(2):
+                sending = False
+                try:
+                    self._check_transport()
+                    sending = True
+                    async with asyncio.timeout(10):
+                        result = await command()
+                except Exception as exc:
+                    if not _connection_error(exc):
+                        raise
+                    self._dead("command lost its connection")
+                    if sending and (tried_send or not replay):
+                        raise RemoteError("The remote connection was lost during the command.") from None
+                    if attempt:
+                        raise _ConnectionUnavailable("The remote connection is closed.",
+                                                     attempted=tried_send) from None
+                    tried_send = sending
+                    await self._reconnect()
+                    try:
+                        self.require_connected()
+                    except _ConnectionUnavailable as unavailable:
+                        unavailable.attempted = tried_send
+                        raise unavailable from None
+                else:
+                    self.last_ok = time.time()
+                    return result
 
     # actions
     async def key(self, key: str, direction: str = "SHORT") -> str:
@@ -134,17 +295,20 @@ class BaseRemote:
         return {}
 
     def status(self, admin: bool) -> dict:
-        s = {"kind": self.kind, "remote": self.state, "unsupported": sorted(self.unsupported)}
-        s.update(self.info())
+        s = {"remote": self.state}
         if admin:
-            s.update(host=self.host, remote_error=self.error, pairing_help=self.pairing_help)
+            s.update(self.info())
+            s.update(kind=self.kind, unsupported=sorted(self.unsupported), host=self.host,
+                     remote_error=self.error, pairing_help=self.pairing_help,
+                     last_ok=self.last_ok, reconnects=self.reconnects,
+                     retry_in=max(0, self._retry_at - time.monotonic()) if self._can_connect() else 0)
         return s
 
     def require_connected(self):
         if self.state != "connected":
             msg = {"needs_pairing": "This device isn't paired yet (Settings → Ports).",
                    "pairing": "Pairing is in progress.", "no_host": "No device address set (Settings → Ports)."}
-            raise RemoteError(msg.get(self.state, "The device isn't reachable right now."))
+            raise _ConnectionUnavailable(msg.get(self.state, "The device isn't reachable right now."))
 
 
 # ======================================================================================
@@ -152,59 +316,60 @@ class AdbMixin:
     """ADB over TCP (adb-shell). Key stored per port in <data>/adbkey."""
 
     adb = None
-    adb_state = "off"       # off | awaiting_approval | connected | error
+    adb_state = "off"
     adb_error = ""
 
-    async def adb_connect(self, auth_timeout=60):
+    async def _open_adb(self, auth_timeout):
         from adb_shell.adb_device_async import AdbDeviceTcpAsync
         from adb_shell.auth.keygen import keygen
         from adb_shell.auth.sign_pythonrsa import PythonRSASigner
 
-        if not hasattr(self, "_adb_lock"):
-            self._adb_lock = asyncio.Lock()
-        async with self._adb_lock:
-            if self.adb_state == "connected" and self.adb is not None:
-                return
-            key = self.dir / "adbkey"
-            if not key.exists():
-                keygen(str(key))
-            signer = PythonRSASigner(Path(str(key) + ".pub").read_text(), key.read_text())
-            dev = AdbDeviceTcpAsync(self.host, 5555, default_transport_timeout_s=9.0)
-            self.adb_state, self.adb_error = "awaiting_approval", ""
-            try:
-                await dev.connect(rsa_keys=[signer], auth_timeout_s=auth_timeout)
-                self.adb, self.adb_state = dev, "connected"
-                (self.dir / "adb_ok").touch()
-            except Exception as e:  # noqa: BLE001
-                self.adb, self.adb_state = None, "error"
-                s = str(e).lower()
-                self.adb_error = ("ADB is off on the device (port 5555 refused): turn on ADB / Network debugging in Developer options."
-                                  if "refused" in s or "111" in s else
-                                  "The device didn't accept the connection. Choose “Allow” on the TV (tick “Always allow”)."
-                                  if "auth" in s or "timeout" in s else f"{type(e).__name__}: {e}")
-                raise RemoteError(self.adb_error) from e
+        key = self.dir / "adbkey"
+        if not key.exists():
+            keygen(str(key))
+        signer = PythonRSASigner(Path(str(key) + ".pub").read_text(), key.read_text())
+        self.adb = AdbDeviceTcpAsync(self.host, 5555, default_transport_timeout_s=9.0)
+        self.adb_state, self.adb_error = "awaiting_approval", ""
+        try:
+            if not await self.adb.connect(rsa_keys=[signer], auth_timeout_s=auth_timeout):
+                raise RemoteError("Choose “Allow” on the TV and try again.")
+            (self.dir / "adb_ok").touch()
+        except Exception as exc:
+            self.adb_error = (
+                "Turn on ADB debugging on the TV." if isinstance(exc, ConnectionRefusedError)
+                else "Could not connect over ADB. Check debugging and approve TanchTV on the TV."
+            )
+            await self.adb_close()
+            self.adb_state = "error"
+            raise RemoteError(self.adb_error) from exc
+        self.adb_state = "connected"
 
     async def adb_close(self):
-        if self.adb is not None:
+        dev, self.adb = self.adb, None
+        if self.adb_state != "error":
+            self.adb_state = "off"
+        if dev is not None:
+            await dev.close()
+
+    async def adb_shell(self, cmd: str, *, replay=True) -> str:
+        from adb_shell.exceptions import AdbCommandFailureException
+
+        async def send():
             try:
-                await self.adb.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self.adb, self.adb_state = None, "off"
+                return await self.adb.shell(cmd, timeout_s=9)
+            except AdbCommandFailureException:
+                raise RemoteError("The TV rejected the ADB command.") from None
+            except Exception:
+                raise _ConnectionUnavailable("The ADB connection was lost.") from None
 
-    async def adb_shell(self, cmd: str) -> str:
-        if self.adb is None:
-            await self.adb_connect(auth_timeout=10)
-        try:
-            return await self.adb.shell(cmd, timeout_s=10)
-        except Exception as e:
-            self.adb, self.adb_state = None, "error"
-            raise RemoteError(f"ADB command failed: {e}") from e
+        return await self._send(send, replay=replay)
 
-    async def adb_key(self, key: str, direction: str):
+    async def adb_key(self, key: str, direction: str, *, replay=True):
         if direction == "END_LONG":
             return
-        await self.adb_shell(f"input keyevent {'--longpress ' if direction == 'START_LONG' else ''}KEYCODE_{key}")
+        press = "--longpress " if direction == "START_LONG" else ""
+        await self.adb_shell(f"input keyevent {press}KEYCODE_{key}",
+                             replay=replay and key not in ("POWER", "SLEEP", "WAKEUP"))
 
     async def adb_text(self, text: str):
         await self.adb_shell("input text " + shlex.quote(text.replace(" ", "%s")))
@@ -214,7 +379,7 @@ class AdbMixin:
 
 
 # ======================================================================================
-class AndroidTVRemote(AdbMixin, BaseRemote):
+class AndroidTVRemote(BaseRemote):
     kind = "androidtv"
     pairing_help = ("Press “Start pairing”: a 6-character code appears on the TV (you'll see it in the picture). "
                     "Type it here.")
@@ -223,57 +388,80 @@ class AndroidTVRemote(AdbMixin, BaseRemote):
         super().__init__(port, data_dir, store)
         self.atv = None
         self.adb_enabled = bool(port.get("adb_enabled"))
-
-    def _make(self):
-        from androidtvremote2 import AndroidTVRemote as _ATV
-        self.atv = _ATV("TanchTV", str(self.dir / "atv_cert.pem"), str(self.dir / "atv_key.pem"), self.host)
-        self.atv.add_is_available_updated_callback(self._on_available)
-
-    def _on_available(self, ok):
-        if self.state in ("connected", "unreachable"):
-            self.state = "connected" if ok else "unreachable"
-
-    def _invalid_auth(self):
-        self.state, self.error = "needs_pairing", "The device rejected the stored pairing; pair again."
+        # ADB has an independent transport and backoff. Its health must not change the Shield state.
+        self._adb_remote = FireTVRemote(port, data_dir, store)
 
     async def start(self):
         if self.host:
-            self._make()
+            from androidtvremote2 import AndroidTVRemote as _ATV
+            self.atv = _ATV("TanchTV", str(self.dir / "atv_cert.pem"), str(self.dir / "atv_key.pem"), self.host)
+            self.atv.add_is_available_updated_callback(self._on_available)
             await self.atv.async_generate_cert_if_missing()
-        if self.adb_enabled and (self.dir / "adb_ok").exists():
-            asyncio.create_task(self._quiet_adb())
+        if self.adb_enabled:
+            await self._adb_remote.start()
         await super().start()
 
-    async def _quiet_adb(self):
-        try:
-            await self.adb_connect(auth_timeout=10)
-        except RemoteError:
-            pass
+    async def stop(self):
+        await asyncio.gather(super().stop(), self._adb_remote.stop())
+
+    def _on_available(self, ok):
+        if not ok:
+            self._dead("Android TV reported a disconnect")
+
+    def _invalid_auth(self):
+        if self.state == "connected":
+            self._dead("Android TV rejected the connection")
 
     async def _close(self):
         if self.atv:
+            task = self.atv._reconnect_task
             self.atv.disconnect()
-        await self.adb_close()
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
 
     async def _connect(self):
-        from androidtvremote2 import CannotConnect, ConnectionClosed, InvalidAuth
+        from androidtvremote2 import InvalidAuth
         try:
             await self.atv.async_connect()
-            self.state, self.error = "connected", ""
-            self.atv.keep_reconnecting(self._invalid_auth)
         except InvalidAuth:
-            self.state, self.error = "needs_pairing", ""
-        except (CannotConnect, ConnectionClosed, OSError) as e:
-            self.state, self.error = "unreachable", str(e)
+            self.error = "The device rejected the stored pairing. Pair again."
+            self._transition("needs_pairing", "pairing required")
+            return False
+        self.atv.keep_reconnecting(self._invalid_auth)
+        self.atv._reconnect_task.add_done_callback(self._reconnect_task_done)
+        return True
 
+    def _reconnect_task_done(self, task):
+        if not task.cancelled():
+            task.exception()  # Retrieve unexpected errors without logging library exception text.
+            if self.atv._reconnect_task is task:
+                self._dead("Android TV reconnect task stopped")
+
+    def _check_transport(self):
+        protocol = self.atv._remote_message_protocol if self.atv else None
+        task = self.atv._reconnect_task if self.atv else None
+        if (protocol is None or protocol.transport is None or protocol.transport.is_closing()
+                or protocol.on_con_lost.done() or (task is not None and task.done())):
+            raise _ConnectionUnavailable("The Android TV connection is closed.")
+
+    async def adb_connect(self, auth_timeout=60):
+        await self._adb_remote.adb_connect(auth_timeout)
+
+    @_pairing_action
     async def pair_start(self):
         if not self.atv:
             raise RemoteError("Set the device address first.")
-        self.atv.disconnect()
-        await self.atv.async_start_pairing()
         self.state, self.error = "pairing", ""
+        try:
+            await self._close()
+            await self.atv.async_start_pairing()
+        except Exception:
+            self.state = "needs_pairing"
+            self.error = "Could not start pairing. Try again."
+            raise RemoteError(self.error) from None
         return {"prompt": "Type the 6-character code shown on the TV.", "code": True}
 
+    @_pairing_action
     async def pair_finish(self, code):
         from androidtvremote2 import ConnectionClosed, InvalidAuth
         try:
@@ -285,63 +473,73 @@ class AndroidTVRemote(AdbMixin, BaseRemote):
             self.state, self.error = "needs_pairing", "Pairing was cancelled on the TV. Start again."
             raise RemoteError(self.error) from e
         self.state = "starting"
+        self._attempts = self._retry_at = 0
         self.poke()
         return {"done": True}
 
     async def key(self, key, direction="SHORT"):
-        if self.state == "connected":
+        async def send():
             self.atv.send_key_command(key, direction)
             return "remote"
-        if self.adb_enabled:
-            await self.adb_key(key, direction)
+
+        try:
+            return await self._send(send, replay=key not in ("POWER", "SLEEP", "WAKEUP"))
+        except _ConnectionUnavailable as exc:
+            if not self.adb_enabled:
+                raise
+            await self._adb_remote.adb_key(key, direction, replay=not exc.attempted)
             return "adb"
-        self.require_connected()
 
     async def text(self, text):
-        if self.state == "connected":
-            # YouTube draws its own keyboard, which ignores both input-method text and letter key presses,
-            # so search it with its own deep link instead (opens the results for the text).
+        async def send():
+            # YouTube's keyboard ignores input-method text. Open its search results directly.
             if self.atv.current_app == YOUTUBE_ATV:
                 self.atv.send_launch_app_command("vnd.youtube://results?search_query=" + quote(text))
                 return "youtube"
             try:
                 self.atv.send_text(text)
-                return "remote"
-            except Exception:  # noqa: BLE001
-                pass
-        if self.adb_enabled:
-            await self.adb_text(text)
-            return "adb"
-        self.require_connected()
-        raise RemoteError("Typing needs a text field selected on the TV.")
+            except Exception as exc:
+                if _connection_error(exc):
+                    raise
+                raise _TypingUnavailable("Typing needs a text field selected on the TV.") from None
+            return "remote"
+
+        try:
+            return await self._send(send)
+        except (_ConnectionUnavailable, _TypingUnavailable):
+            if not self.adb_enabled:
+                raise
+            return await self._adb_remote.text(text)
 
     async def launch(self, app_id):
         link, pkg = APPS[app_id]["androidtv"]
-        if self.state == "connected":
+
+        async def send():
             self.atv.send_launch_app_command(link)
             return "remote"
-        if self.adb_enabled:
-            await self.adb_launch(pkg)
+
+        try:
+            return await self._send(send)
+        except _ConnectionUnavailable:
+            if not self.adb_enabled:
+                raise
+            # Shield app shortcuts can use a different package from Fire TV.
+            await self._adb_remote.adb_launch(pkg)
             return "adb"
-        self.require_connected()
 
     def info(self):
-        d = {"adb_enabled": self.adb_enabled, "adb": self.adb_state if self.adb_enabled else "off",
-             "adb_error": self.adb_error if self.adb_enabled else ""}
+        adb = self._adb_remote
+        d = {"adb_enabled": self.adb_enabled, "adb": adb.adb_state if self.adb_enabled else "off",
+             "adb_error": adb.adb_error if self.adb_enabled else ""}
         if self.state == "connected" and self.atv:
-            d["is_on"] = self.atv.is_on
-            d["current_app"] = self.atv.current_app
-            di = self.atv.device_info
-            if isinstance(di, dict):
-                d["device"] = {k: di.get(k) for k in ("manufacturer", "model", "sw_version")}
+            try:
+                di = self.atv.device_info
+                d.update(is_on=self.atv.is_on, current_app=self.atv.current_app)
+                if isinstance(di, dict):
+                    d["device"] = {k: di.get(k) for k in ("manufacturer", "model", "sw_version")}
+            except Exception:
+                pass
         return d
-
-    def status(self, admin):
-        s = super().status(admin)
-        if not admin:
-            for k in ("adb_enabled", "adb", "adb_error"):
-                s.pop(k, None)
-        return s
 
 
 # ======================================================================================
@@ -363,51 +561,55 @@ class FireTVRemote(AdbMixin, BaseRemote):
 
     async def _connect(self):
         if not (self.dir / "adb_ok").exists():
-            self.state = "needs_pairing"
-            return
-        try:
-            await self.adb_connect(auth_timeout=10)
-            self.state, self.error = "connected", ""
-        except RemoteError as e:
-            self.state, self.error = ("needs_pairing" if "Allow" in str(e) else "unreachable"), str(e)
+            self._transition("needs_pairing", "ADB approval required")
+            return False
+        await self._open_adb(auth_timeout=6)
+        return True
 
-    async def pair_start(self):
+    def _connect_error(self, exc):
+        self.adb_state = "error"
+        self.adb_error = self.adb_error or super()._connect_error(exc)
+        return self.adb_error
+
+    def _check_transport(self):
+        if self.adb is None or not self.adb.available:
+            raise _ConnectionUnavailable("The ADB connection is closed.")
+
+    async def _health_check(self):
+        self._check_transport()
+        result = await self.adb.shell("echo ok", timeout_s=2)
+        if result.strip() != "ok":
+            raise _ConnectionUnavailable("The ADB health check failed.")
+
+    @_pairing_action
+    async def adb_connect(self, auth_timeout=60):
         if not self.host:
             raise RemoteError("Set the device address first.")
         self.state, self.error = "pairing", ""
-        await self.adb_close()
         try:
-            await self.adb_connect(auth_timeout=60)      # the TV shows "Allow USB debugging?"
-        except RemoteError as e:
-            self.state, self.error = "needs_pairing", str(e)
-            raise
-        self.state, self.error = "connected", ""
+            await self.adb_close()
+            await self._open_adb(auth_timeout)
+        except Exception as exc:
+            self.state, self.error = "needs_pairing", self._connect_error(exc)
+            raise RemoteError(self.error) from None
+        self._connected()
+        self.poke()
+
+    async def pair_start(self):
+        await self.adb_connect()
         return {"done": True}
 
     async def key(self, key, direction="SHORT"):
-        self._ensure()
         await self.adb_key(key, direction)
         return "adb"
 
     async def text(self, text):
-        self._ensure()
         await self.adb_text(text)
         return "adb"
 
     async def launch(self, app_id):
-        self._ensure()
         await self.adb_launch(APPS[app_id]["firetv"])
         return "adb"
-
-    def _ensure(self):
-        if self.state != "connected" or self.adb is None:
-            if self.state == "connected":
-                self.state = "unreachable"
-                self.poke()
-            self.require_connected()
-
-    def info(self):
-        return {}
 
 
 # ======================================================================================
@@ -427,6 +629,8 @@ class AppleTVRemote(BaseRemote):
         self.conf = None
         self._pair_queue = []
         self._pairing = None
+        self._listener = None
+        self._session = None
 
     async def _scan(self):
         import pyatv
@@ -453,53 +657,103 @@ class AppleTVRemote(BaseRemote):
         return out
 
     async def _close(self):
-        if self.atv:
-            try:
-                self.atv.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self.atv = None
-        if self._pairing:
-            try:
-                await self._pairing.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._pairing = None
+        atv, self.atv = self.atv, None
+        self._listener = None
+        self.conf = None
+        self._pair_queue.clear()
+        pairing, self._pairing = self._pairing, None
+        session, self._session = self._session, None
+        try:
+            if atv is not None:
+                tasks = atv.close()
+                if tasks:
+                    async with asyncio.timeout(2):
+                        await asyncio.gather(*tasks, return_exceptions=True)
+        except Exception:
+            pass
+        finally:
+            if session is not None:
+                await session.close()
+            if pairing is not None:
+                try:
+                    await pairing.close()
+                except Exception:
+                    pass
 
     async def _connect(self):
+        import aiohttp
         import pyatv
+
         conf = await self._scan()
         if self._needs(conf):
-            self.state = "needs_pairing"
-            return
+            self.error = ""
+            self._transition("needs_pairing", "pairing required")
+            return False
+        self._session = aiohttp.ClientSession()
         try:
-            atv = await pyatv.connect(conf, asyncio.get_running_loop())
+            atv = await pyatv.connect(conf, asyncio.get_running_loop(), session=self._session)
         except pyatv.exceptions.AuthenticationError:
-            # e.g. after a tvOS update/reset, or TanchTV was removed under Remotes and Devices
-            self.state = "needs_pairing"
-            self.error = "The Apple TV no longer accepts TanchTV's pairing (updated or reset?). Pair again."
-            return
+            await self._close()
+            self.error = "The Apple TV no longer accepts TanchTV's pairing. Pair again."
+            self._transition("needs_pairing", "pairing rejected")
+            return False
+        self.atv = atv
         remote = self
 
-        class _L:
+        class Listener:
             def connection_lost(self, exc):
-                remote.state, remote.error = "unreachable", f"Connection lost: {exc}"
-                remote.poke()
+                self.connection_closed()
 
             def connection_closed(self):
-                if remote.state == "connected":
-                    remote.state = "unreachable"
-                    remote.poke()
+                if remote._listener is self:
+                    remote._dead("Apple TV closed its connection")
 
-        atv.listener = _L()
-        self.atv, self.state, self.error = atv, "connected", ""
+        # pyatv holds a weak reference and delivers only the first notification per facade.
+        self._listener = Listener()
+        atv.listener = self._listener
+        return True
 
+    def _companion(self):
+        from pyatv.const import Protocol
+
+        power = self._proto(self.atv.power, Protocol.Companion)
+        return power.api if power is not None else None
+
+    def _check_transport(self):
+        if self.atv is None:
+            raise _ConnectionUnavailable("The Apple TV connection is closed.")
+        companion = self._companion()
+        mrp = self._mrp(self.atv.remote_control)
+        if companion is not None:
+            conn = companion._connection
+            if conn is None or conn.transport is None or conn.transport.is_closing():
+                raise _ConnectionUnavailable("The Apple TV Companion connection is closed.")
+        if mrp is not None:
+            conn = mrp.protocol.connection
+            # Native MRP has a transport, while tunneled MRP uses the AirPlay data channel.
+            if hasattr(conn, "data_channel"):
+                transport = getattr(conn.data_channel, "transport", None)
+            else:
+                transport = conn._transport
+            if transport is None or transport.is_closing():
+                raise _ConnectionUnavailable("The Apple TV Media Remote connection is closed.")
+        if companion is None and mrp is None:
+            raise _ConnectionUnavailable("The Apple TV has no remote connection.")
+
+    async def _health_check(self):
+        self._check_transport()
+        companion = self._companion()
+        if companion is not None:
+            await companion.app_list()
+        # pyatv sends its own heartbeats on native MRP and AirPlay.
+
+    @_pairing_action
     async def pair_start(self):
         import pyatv
         if not self.host:
             raise RemoteError("Set the device address first.")
-        await self._close()
         self.state, self.error = "pairing", ""
+        await self._close()
         # Always pair from scratch: with old credentials attached the Apple TV treats us as already
         # paired and never shows a PIN (and an update/reset may have invalidated them anyway).
         self.creds = {}
@@ -508,6 +762,7 @@ class AppleTVRemote(BaseRemote):
         self._pair_queue = self._needs_all(conf)
         if not self._pair_queue:
             self.state = "starting"
+            self._attempts = self._retry_at = 0
             self.poke()
             return {"done": True}
         return await self._begin_next(pyatv)
@@ -523,6 +778,7 @@ class AppleTVRemote(BaseRemote):
         step = f" (step {len(self._needs_all(self.conf)) - len(self._pair_queue) + 1} of {len(self._needs_all(self.conf))})"
         return {"prompt": f"Type the PIN shown on the Apple TV{step}.", "code": True, "step": name}
 
+    @_pairing_action
     async def pair_finish(self, code):
         import pyatv
         if not self._pairing:
@@ -533,7 +789,7 @@ class AppleTVRemote(BaseRemote):
             await self._pairing.finish()
         except Exception as e:  # noqa: BLE001
             await self._close()
-            self.state, self.error = "needs_pairing", f"Pairing failed: {e}"
+            self.state, self.error = "needs_pairing", "Wrong PIN or pairing cancelled. Start again."
             raise RemoteError("Wrong PIN or pairing cancelled. Start again.") from e
         if not self._pairing.has_paired:
             await self._close()
@@ -547,6 +803,7 @@ class AppleTVRemote(BaseRemote):
         if self._pair_queue:
             return await self._begin_next(pyatv)
         self.state = "starting"
+        self._attempts = self._retry_at = 0
         self.poke()
         return {"done": True}
 
@@ -586,7 +843,9 @@ class AppleTVRemote(BaseRemote):
                 await pw.turn_off()
                 return
             except Exception as e:  # noqa: BLE001
-                log.info("Apple TV %s: Companion sleep failed (%s), using Home-hold fallback", self.host, e)
+                self._check_transport()
+                if _connection_error(e):
+                    raise
         rc = self._mrp(self.atv.remote_control)
         if rc is None:
             await self.atv.power.turn_off()
@@ -607,7 +866,9 @@ class AppleTVRemote(BaseRemote):
                 await pw.turn_on()
                 break
             except Exception as e:  # noqa: BLE001
-                log.info("Apple TV %s: wake failed over one protocol (%s), trying the next", self.host, e)
+                self._check_transport()
+                if _connection_error(e):
+                    raise
         await asyncio.sleep(1)
         for rc in (self._proto(self.atv.remote_control, Protocol.Companion), self._mrp(self.atv.remote_control)):
             if rc is None:
@@ -616,21 +877,32 @@ class AppleTVRemote(BaseRemote):
                 await rc.home()
                 return
             except Exception as e:  # noqa: BLE001
-                log.info("Apple TV %s: Home press failed (%s)", self.host, e)
+                self._check_transport()
+                if _connection_error(e):
+                    raise
+        raise RemoteError("The Apple TV did not respond to Wake.")
 
     async def key(self, key, direction="SHORT"):
         from pyatv.const import InputAction
-        self.require_connected()
+
         if key in self.unsupported:
             raise RemoteError("Apple TV has no such button.")
-        try:
-            return await self._key(self._mrp(self.atv.remote_control) or self.atv.remote_control, key, direction, InputAction)
-        except RemoteError:
-            raise
-        except Exception:  # noqa: BLE001  MRP failed: try whatever pyatv picks (Companion)
-            if self._mrp(self.atv.remote_control) is None:
-                raise
-            return await self._key(self.atv.remote_control, key, direction, InputAction)
+        power = key in ("POWER", "SLEEP", "WAKEUP")
+
+        async def send():
+            rc = self.atv.remote_control
+            mrp = self._mrp(rc)
+            try:
+                return await self._key(mrp or rc, key, direction, InputAction)
+            except Exception as exc:
+                if power or key == "SETTINGS" or isinstance(exc, RemoteError) or mrp is None or _connection_error(exc):
+                    raise
+                self._check_transport()
+                return await self._key(rc, key, direction, InputAction)
+
+        # A lost reply cannot tell us whether sleep/wake already happened, including a
+        # disconnect caused by successful sleep. Only retry if preflight failed.
+        return await self._send(send, replay=not power)
 
     async def _key(self, rc, key, direction, InputAction):
         if direction == "END_LONG":
@@ -662,17 +934,24 @@ class AppleTVRemote(BaseRemote):
         return "atv"
 
     async def text(self, text):
-        self.require_connected()
-        try:
-            await self.atv.keyboard.text_set(text)
-        except Exception as e:  # noqa: BLE001
-            raise RemoteError("Select a text field on the Apple TV first.") from e
-        return "atv"
+        async def send():
+            try:
+                await self.atv.keyboard.text_set(text)
+            except Exception as exc:
+                self._check_transport()
+                if _connection_error(exc):
+                    raise
+                raise RemoteError("Select a text field on the Apple TV first.") from None
+            return "atv"
+
+        return await self._send(send)
 
     async def launch(self, app_id):
-        self.require_connected()
-        await self.atv.apps.launch_app(APPS[app_id]["appletv"])
-        return "atv"
+        async def send():
+            await self.atv.apps.launch_app(APPS[app_id]["appletv"])
+            return "atv"
+
+        return await self._send(send)
 
     def info(self):
         d = {}
@@ -712,7 +991,7 @@ class Remotes:
         try:
             await drv.start()
         except Exception as e:  # noqa: BLE001
-            drv.state, drv.error = "error", f"{type(e).__name__}: {e}"
+            drv.state, drv.error = "error", f"Could not start the remote ({type(e).__name__})."
 
     async def remove(self, port_id: int):
         drv = self.r.pop(port_id, None)

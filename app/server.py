@@ -43,6 +43,7 @@ from webauthn.helpers.structs import (
 from db import DB, hash_password, verify_password, db_path
 from ports import build_go2rtc_yaml, list_capture_devices, stream_names
 from remotes import APPS, KEYS, KINDS, RemoteError, Remotes, remote_error_detail
+from cast import Casts
 
 log = logging.getLogger("tanchtv")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -161,7 +162,8 @@ def note_fail(ip: str) -> None:
 # ======================================================================================
 # Middleware: session + CSRF
 # ======================================================================================
-# /vlc/<token>/... is public by design: VLC can't log in, the secret token in the URL is the credential.
+# /vlc/<token>/... and /cast/<token>/... are public by design: VLC and Chromecasts can't log in, the secret
+# token in the URL is the credential.
 PUBLIC_PATHS = {"/login", "/healthz", "/api/login", "/api/auth/config", "/api/invite/info",
                 "/api/passkeys/login/options", "/api/passkeys/login/verify",
                 "/auth/google/start", "/auth/google/callback", "/favicon.ico"}
@@ -175,7 +177,7 @@ async def auth_mw(request: web.Request, handler):
         if origin and urlparse(origin).netloc != request.host:
             return jerr("Cross-site request blocked", 403)
     p = request.path
-    if p in PUBLIC_PATHS or p.startswith("/static/") or p.startswith("/invite/") or p.startswith("/vlc/"):
+    if p in PUBLIC_PATHS or p.startswith("/static/") or p.startswith("/invite/") or p.startswith("/vlc/") or p.startswith("/cast/"):
         return await handler(request)
     if not request["user"]:
         if p.startswith("/api/") or p.endswith(".js"):
@@ -706,6 +708,63 @@ async def streamlink_delete(request):
     return web.json_response({"ok": True})
 
 
+# ---- Cast a port's picture to a Chromecast (Android TV boxes); see cast.py ----
+@routes.get("/api/cast")
+@control_only
+async def cast_status(request):
+    db, casts = db_(request), request.app["casts"]
+    active = casts.status()
+    return web.json_response({"targets": [
+        {"port_id": p["id"], "name": p["name"], "cast": active.get(p["id"]), "error": casts.last_error(p["id"])}
+        for p in db.ports() if casts.can_receive(p)]})
+
+
+@routes.post("/api/cast")
+@control_only
+async def cast_start(request):
+    d, db = await body(request), db_(request)
+    try:
+        src, dst = db.port(int(d.get("source"))), db.port(int(d.get("target")))
+    except (TypeError, ValueError):
+        src = dst = None
+    if not src or not dst:
+        return jerr("Pick a TV to cast and a TV to cast to.")
+    drv = remotes(request).get(dst["id"])
+
+    async def wake():
+        """Wake the target box if its remote says it's asleep. True if a wake key was sent."""
+        if drv and drv.info().get("is_on") is False:
+            await drv.key("WAKEUP")
+            return True
+        return False
+    try:
+        await request.app["casts"].start(src, dst, request["user"]["username"], wake)
+    except ValueError as e:
+        return jerr(str(e))
+    return web.json_response({"ok": True})
+
+
+@routes.post("/api/cast/stop")
+@control_only
+async def cast_stop(request):
+    try:
+        tid = int((await body(request)).get("target"))
+    except (TypeError, ValueError):
+        return jerr("Which TV?")
+    return web.json_response({"ok": await request.app["casts"].stop(tid, "stopped by " + request["user"]["username"])})
+
+
+@routes.get("/cast/{token}/{name}")
+async def cast_file(request):
+    """The HLS stream a Chromecast plays. Public (Chromecasts can't sign in): the random token is the credential."""
+    p = request.app["casts"].file(request.match_info["token"], request.match_info["name"])
+    if p is None:
+        raise web.HTTPNotFound()
+    ct = "application/vnd.apple.mpegurl" if p.suffix == ".m3u8" else "video/mp2t"
+    return web.FileResponse(p, headers={"Content-Type": ct, "Cache-Control": "no-cache",
+                                        "Access-Control-Allow-Origin": "*"})
+
+
 @routes.get("/vlc/{token}/stream.ts")
 @routes.get("/vlc/{token}")
 async def vlc_stream(request):
@@ -1068,6 +1127,7 @@ async def admin_port_delete(request):
     db = db_(request)
     db.run("DELETE FROM ports WHERE id=?", p["id"])
     db.run("UPDATE stream_links SET port_id=NULL WHERE port_id=?", p["id"])
+    await request.app["casts"].drop_port(p["id"])
     shutil.rmtree(DATA / "ports" / str(p["id"]), ignore_errors=True)
     for v in [x for x in viewers.s.values() if x.get("port_id") == p["id"]]:
         await viewers.kill(v["sid"], "admin")
@@ -1648,6 +1708,7 @@ async def on_startup(app):
             db.run("UPDATE ports SET creds=? WHERE id=?", fields["creds"], pid)
 
     app["remotes"] = Remotes(DATA / "ports", store)
+    app["casts"] = Casts(lambda pid: f"{GO2RTC_RTSP}/{stream_names(pid)[0]}?video=h264&audio=opus", PORT)
     for p in db.ports():
         await app["remotes"].add(p)
     app["go2rtc_sync"] = asyncio.create_task(_startup_sync(app))
@@ -1656,6 +1717,7 @@ async def on_startup(app):
 
 
 async def on_cleanup(app):
+    await app["casts"].shutdown()
     await app["http"].close()
 
 

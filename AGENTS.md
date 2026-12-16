@@ -22,6 +22,8 @@ app/
   remotes.py     Remote drivers: BaseRemote (state machine, reconnect loop), AdbMixin,
                  AndroidTVRemote (androidtvremote2 + optional ADB), FireTVRemote (ADB),
                  AppleTVRemote (pyatv: AirPlay + Companion + MRP). KEYS / APPS tables. Remotes manager.
+  cast.py        Cast to…: HLS (ffmpeg, Opus -> AAC) served at /cast/<token>/, played by an Android TV box's
+                 built-in Chromecast (pychromecast, Default Media Receiver); watcher ends dead sessions.
   ports.py       Capture-device discovery from sysfs (USB path, name, audio card), go2rtc YAML builder.
   db.py          SQLite schema + helpers: users, sessions, invites, passkeys, stream_links, ports, settings.
   cli.py         Admin CLI (built-in admin password/enable/disable, users, logout-all).
@@ -141,6 +143,13 @@ pages automatically, but a page kept open across several deploys runs its old co
   their middle, presses faster than ~3/s get dropped, and once the focus guess was off an OK press
   started playing a show. Don't ship it without checking the focus (e.g. from the captured picture). Launch YouTube with `vnd.youtube://`: an `https://` link opens an
   "Open with" chooser when another app (e.g. Downloader) also handles web links.
+- **Cast to…** (`cast.py`, `/api/cast*`, can-control users): only Android TV ports can receive; a TV can't
+  cast to itself and a TV that's showing a cast can't be cast (no mirror loops). Connect to the Chromecast by
+  IP (`get_chromecast_from_host`): mDNS discovery fails on TrueNAS (port 5353 taken). A sleeping box refuses
+  to launch the receiver, so the app wakes it with its remote first. On stop, only quit the receiver if it's
+  still playing *our* URL (quitting blindly once closed someone's Spotify). ~5–10 s behind live.
+  AirPlay doesn't work: pyatv `stream.play_url` on tvOS 26 gets `/play` accepted, the Apple TV never fetches
+  the URL and `/playback-info` answers 500, even for Apple's own sample HLS (pyatv 0.18.0, newest).
 - **Apple TV text**: pyatv `keyboard.text_set` works wherever tvOS shows its keyboard, YouTube included.
 - **HDCP**: none on the capture path; DRM apps may show black. **CEC**: not wired on MS2109.
 

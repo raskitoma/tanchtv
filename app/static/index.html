@@ -353,10 +353,14 @@
   .modechoice .btn small { display: block; color: var(--muted); line-height: 1.4; margin-top: 2px; }
   .modechoice .btn.accent small { color: var(--accent-ink); opacity: .8; }
   .modechoice .btn span.ico { font-size: 26px; margin-right: 4px; }
+  .castlist { display: flex; flex-direction: column; gap: 8px; }
+  .castrow { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel2); }
+  .castrow > div { flex: 1; min-width: 0; } .castrow small { display: block; color: var(--muted); }
+  .castrow .bad { color: #ff8b8e; }
 </style>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></symbol><symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/><circle cx="12" cy="12" r="7"/></symbol><symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></symbol><symbol id="i-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7l6.5 9h-13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17l-6.5-9h13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12l9-6.5v13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12l-9 6.5v-13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol><symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9v11.5h13V9"/><path d="M10 20.5v-6h4v6"/></symbol><symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></symbol><symbol id="i-rew" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 6v12L3.5 12z" fill="currentColor" stroke="none"/><path d="M20.5 6v12l-8-6z" fill="currentColor" stroke="none"/></symbol><symbol id="i-ff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 6v12l8-6z" fill="currentColor" stroke="none"/><path d="M3.5 6v12l8-6z" fill="currentColor" stroke="none"/></symbol><symbol id="i-playpause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6v12l8.5-6z" fill="currentColor" stroke="none"/><path d="M15.5 6.5v11M20 6.5v11"/></symbol><symbol id="i-voldown" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/></symbol><symbol id="i-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></symbol><symbol id="i-volup" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/><path d="M18.5 6.5a7.8 7.8 0 0 1 0 11"/></symbol><symbol id="i-tv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/></symbol><symbol id="i-gamepad" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="19" height="11" rx="4"/><path d="M7 11v3M5.5 12.5h3"/><path d="M15.5 12h.01M18 13.5h.01"/></symbol><symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol><symbol id="i-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 16l-4-4 4-4M6 12h10"/></symbol><symbol id="i-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9.5" r="1.8"/><path d="m21 16-5-5-9 9"/></symbol></svg>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></symbol><symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/><circle cx="12" cy="12" r="7"/></symbol><symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></symbol><symbol id="i-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7l6.5 9h-13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17l-6.5-9h13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12l9-6.5v13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12l-9 6.5v-13z" fill="currentColor" stroke="none"/></symbol><symbol id="i-back" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol><symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9v11.5h13V9"/><path d="M10 20.5v-6h4v6"/></symbol><symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></symbol><symbol id="i-rew" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 6v12L3.5 12z" fill="currentColor" stroke="none"/><path d="M20.5 6v12l-8-6z" fill="currentColor" stroke="none"/></symbol><symbol id="i-ff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.5 6v12l8-6z" fill="currentColor" stroke="none"/><path d="M3.5 6v12l8-6z" fill="currentColor" stroke="none"/></symbol><symbol id="i-playpause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6v12l8.5-6z" fill="currentColor" stroke="none"/><path d="M15.5 6.5v11M20 6.5v11"/></symbol><symbol id="i-voldown" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/></symbol><symbol id="i-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></symbol><symbol id="i-volup" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor" stroke="none"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/><path d="M18.5 6.5a7.8 7.8 0 0 1 0 11"/></symbol><symbol id="i-tv" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/></symbol><symbol id="i-gamepad" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="7" width="19" height="11" rx="4"/><path d="M7 11v3M5.5 12.5h3"/><path d="M15.5 12h.01M18 13.5h.01"/></symbol><symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol><symbol id="i-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 16l-4-4 4-4M6 12h10"/></symbol><symbol id="i-cast" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8"/><path d="M2 16a5 5 0 0 1 4 4"/><path d="M2 20h.01"/></symbol><symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1.5 14h5M9.5 8h5M17.5 16h5"/></symbol><symbol id="i-full" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></symbol><symbol id="i-exitfull" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></symbol><symbol id="i-hand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V11M12 10V4a1.5 1.5 0 0 1 3 0v7M15 10.5V6.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-.6a6 6 0 0 1-4.8-2.4l-2.7-3.7a1.5 1.5 0 0 1 2.4-1.8L9 15.5V11"/></symbol><symbol id="i-pin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v4.5M8.5 4h7M9.5 4v6.2L6.5 14v2h11v-2l-3-3.8V4"/></symbol><symbol id="i-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9.5" r="1.8"/><path d="m21 16-5-5-9 9"/></symbol></svg>
 <header>
   <h1 class="brand"><img src="/static/logo.svg" alt=""><span>Tanch<b>TV</b></span></h1>
   <div class="portsel" id="portSel" hidden>
@@ -397,6 +401,7 @@
       <span class="chip" id="chipFollow" title="Which TV this phone controls"><i></i><span>Following your screen</span></span>
       <button class="btn small" id="rmFollow" type="button">Stop following</button>
       <button class="btn small" id="rmPreviewBtn" type="button" title="Show a small live picture of the TV"><svg class="ic" aria-hidden="true"><use href="#i-image"/></svg></button>
+      <button class="btn small" id="rmCastBtn" type="button" hidden title="Cast this TV to another TV"><svg class="ic" aria-hidden="true"><use href="#i-cast"/></svg></button>
     </div>
     <img class="rm-preview" id="rmPreview" alt="Live picture of the TV" hidden>
     <div class="pad" id="pad">
@@ -444,11 +449,12 @@
         <datalist id="volMarks"><option value="100"></option></datalist>
         <button type="button" id="volOut" title="Back to 100%">100%</button>
       </span>
-      <button id="btnMix" title="Sound mixer: voices, leveling, bass, treble (X)" aria-expanded="false">🎚</button>
+      <button id="btnMix" title="Sound mixer: voices, leveling, bass, treble (X)" aria-expanded="false"><svg class="ic" aria-hidden="true"><use href="#i-sliders"/></svg></button>
       <button id="btnQ" title="Video quality: Auto / HD 1080p / SD 720p (Q)">Auto</button>
-      <button id="btnFull" title="Fullscreen (F)">⛶</button>
-      <button id="btnGest" hidden title="Swipe gestures on the picture (G): swipe = arrows, double-tap = OK, hold = Back">👆</button>
-      <button id="btnPin" hidden title="Keep the remote visible">📌</button>
+      <button id="btnCast" hidden title="Cast to another TV"><svg class="ic" aria-hidden="true"><use href="#i-cast"/></svg></button>
+      <button id="btnFull" title="Fullscreen (F)"><svg class="ic" aria-hidden="true"><use href="#i-full"/></svg></button>
+      <button id="btnGest" hidden title="Swipe gestures on the picture (G): swipe = arrows, double-tap = OK, hold = Back"><svg class="ic" aria-hidden="true"><use href="#i-hand"/></svg></button>
+      <button id="btnPin" hidden title="Keep the remote visible"><svg class="ic" aria-hidden="true"><use href="#i-pin"/></svg></button>
     </div>
   </div>
 
@@ -691,6 +697,16 @@
   <div class="dlg-body">
     <div class="linkbox"><input class="input" id="vlcLink" readonly><button class="btn accent" type="button" id="vlcCopy">Copy</button></div>
     <p class="help">Paste it in VLC: <b>Media → Open Network Stream</b> (Ctrl+N). You can copy it again here any time.</p>
+  </div>
+</dialog>
+
+<!-- ============ Cast to… (Chromecast: Android TV boxes) ============ -->
+<dialog id="castDlg" style="width:min(440px, 94vw)">
+  <div class="dlg-head"><h2 id="castTitle">Cast to…</h2><button class="btn ghost small" data-close>✕</button></div>
+  <div class="dlg-body">
+    <div id="castList" class="castlist"></div>
+    <p class="help" style="margin-bottom:0">The other TV plays this TV's picture and sound, a few seconds behind.
+      Press Back on that TV, or Stop here, to end it.</p>
   </div>
 </dialog>
 
@@ -1062,6 +1078,7 @@ syncQ();
 
 // ---- port switcher ----
 function renderPortSel() {
+  if (typeof updateCastBtn === 'function') try { updateCastBtn(); } catch {}
   $('portSel').hidden = !ports.length;
   if (!curPort) return;
   $('portName').textContent = curPort.name;
@@ -1344,7 +1361,7 @@ const fsEl = () => document.fullscreenElement || document.webkitFullscreenElemen
 function setPseudoFull(on) {
   wrap.classList.toggle('pseudo-fs', on);
   document.documentElement.classList.toggle('noscroll', on);
-  $('btnFull').textContent = on ? '✕' : '⛶';
+  $('btnFull').innerHTML = `<svg class="ic" aria-hidden="true"><use href="#i-${on ? 'exitfull' : 'full'}"/></svg>`;
   $('btnFull').title = on ? 'Exit full screen (F / Esc)' : 'Fullscreen (F)';
   wake();
 }
@@ -1362,7 +1379,7 @@ async function toggleFull() {
   setPseudoFull(true);
 }
 document.addEventListener('fullscreenchange', () => {
-  $('btnFull').textContent = fsEl() ? '✕' : '⛶';
+  $('btnFull').innerHTML = `<svg class="ic" aria-hidden="true"><use href="#i-${fsEl() ? 'exitfull' : 'full'}"/></svg>`;
   if (!fsEl()) { try { screen.orientation.unlock(); } catch {} }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && wrap.classList.contains('pseudo-fs')) setPseudoFull(false); });
@@ -2116,6 +2133,51 @@ $('portForm').addEventListener('submit', async e => {
   } catch (err) { $('pfErr').textContent = err.message; $('pfErr').hidden = false; }
   finally { $('pfSave').disabled = false; }
 });
+
+// ================= Cast to… (play this TV's picture on another TV with Chromecast built in) =================
+// Only Android TV boxes can receive (the server knows which); you can't cast a TV to itself.
+const castTargets = () => canControl ? ports.filter(p => p.kind === 'androidtv' && p.id !== curPort?.id) : [];
+function updateCastBtn() {
+  const any = castTargets().length > 0;
+  $('btnCast').hidden = !any; $('rmCastBtn').hidden = !any;
+}
+let castTID = 0;
+async function loadCast() {
+  if (!curPort) return;
+  $('castTitle').textContent = `Cast ${curPort.name} to…`;
+  let data;
+  try { data = await getJSON('/api/cast'); } catch (err) { $('castList').innerHTML = `<p class="help">${esc(err.message)}</p>`; return; }
+  const rows = data.targets.filter(t => t.port_id !== curPort.id);
+  $('castList').innerHTML = rows.length ? rows.map(t => {
+    const c = t.cast, mine = c && c.source_id === curPort.id;
+    const what = c ? (c.state === 'starting' ? `Starting ${esc(c.source_name)}…` : `Showing ${esc(c.source_name)}`) + ` · ${esc(c.by)}`
+                   : t.error ? `<span class="bad">${esc(t.error)}</span>` : 'Not casting';
+    return `<div class="castrow" data-t="${t.port_id}"><div><b>${esc(t.name)}</b><small>${what}</small></div>
+      ${c ? `<button class="btn small danger" data-f="stop">Stop</button>` : ''}
+      ${mine ? '' : `<button class="btn small accent" data-f="cast">${c ? 'Cast here instead' : 'Cast'}</button>`}</div>`;
+  }).join('') : '<p class="help">No other TV here can receive a cast. Android TV boxes (like the Shield) can.</p>';
+}
+function openCast() {
+  $('castDlg').showModal(); loadCast();
+  clearInterval(castTID); castTID = setInterval(() => { if ($('castDlg').open) loadCast(); else clearInterval(castTID); }, 3000);
+}
+$('btnCast').onclick = openCast;
+$('rmCastBtn').onclick = openCast;
+$('castList').addEventListener('click', async e => {
+  const b = e.target.closest('[data-f]'); if (!b) return;
+  const row = b.closest('[data-t]'), target = +row.dataset.t, name = row.querySelector('b').textContent;
+  b.disabled = true;
+  try {
+    if (b.dataset.f === 'cast') {
+      await api('/api/cast', { source: curPort.id, target });
+      toast(`Casting ${curPort.name} to ${name}. It shows up in a few seconds.`);
+    } else {
+      await api('/api/cast/stop', { target }); toast(`Stopped casting to ${name}.`);
+    }
+  } catch (err) { toast(err.message, true); }
+  loadCast();
+});
+updateCastBtn();
 </script>
 </body>
 </html>

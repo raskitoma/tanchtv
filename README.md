@@ -79,6 +79,10 @@ Prefer to do it yourself? See [Manual installation](#manual-installation).
   admins see all. Copy a link again any time; revocable, optional expiry. One link can show any TV:
   change what it shows, or set it to *Follow me* (the TV you last switched to); open players switch
   over in seconds.
+- **Cast to…**: play one TV's picture and sound on another TV that has Chromecast built in (Android TV
+  boxes like the NVIDIA Shield), from the player bar or the phone remote; a few seconds behind live.
+  The box is woken first if it's asleep; press Back on it or Stop in TanchTV to end. (AirPlay to Apple TV
+  isn't possible yet: tvOS 26 rejects it.)
 - **Ports** settings: pick a capture card, the box type and its address, pair with a live picture
   of the TV in a pop-up so you can read the code.
 

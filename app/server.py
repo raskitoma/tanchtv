@@ -1328,6 +1328,12 @@ viewers = Viewers()
 # ======================================================================================
 SIGNAL_EVERY = 4          # seconds between checks
 SIGNAL_LOST_AFTER = 2     # this many flat/failed checks in a row = no signal (~8 s)
+# No-sound warning: an MS2109 can hang so that it keeps sending the picture but only digital silence, until
+# it loses all power (HDMI and USB unplugged). Silence only counts while the picture moves (not when paused).
+SOUND_EVERY = 30          # seconds between sound checks
+SILENT_CHECKS = 10        # this many silent checks in a row = warn (~5 min)
+SILENCE_DB = -85          # peak below this = digital silence (a quiet scene still has some noise)
+MOVED = 4                 # a thumbnail channel changing by this much = the picture moved
 FLAT = 3                  # flat colour = every RGB channel of the 8x8 thumbnail within FLAT*4 levels
 
 
@@ -1356,15 +1362,23 @@ def no_signal_pattern(raw: bytes) -> str | None:
     return "bars"
 
 
+def peak_db(out: str) -> float | None:
+    """Peak level from ffmpeg's volumedetect output; None when it measured nothing."""
+    m = re.findall(r"max_volume: (-?inf|-?[\d.]+) dB", out)
+    return float(m[-1]) if m else None
+
+
 class SignalWatch:
     def __init__(self):
-        self.s = {}       # port id -> {"signal": bool, "since": ts, "reason": str, "bad": int}
+        self.s = {}       # port id -> {"signal": bool, "since": ts, "reason": str, "bad": int,
+                          #             "thumb": bytes, "moved": ts, "quiet": silent checks in a row}
 
     def get(self, pid) -> dict:
         st = self.s.get(pid)
         if not st:
-            return {"signal": True}
-        return {"signal": st["signal"], "signal_since": st["since"], **({"signal_reason": st["reason"]} if not st["signal"] else {})}
+            return {"signal": True, "no_sound": False}
+        return {"signal": st["signal"], "signal_since": st["since"],
+                "no_sound": st["signal"] and st["quiet"] >= SILENT_CHECKS, **({"signal_reason": st["reason"]} if not st["signal"] else {})}
 
     async def _flat(self, http, pid) -> str | None:
         """Return why this port has no picture ('flat', 'no video') or None when it looks fine."""
@@ -1386,7 +1400,56 @@ class SignalWatch:
             proc.kill()
             await proc.wait()
             return None                      # can't tell: don't flip anything
+        st = self.s.get(pid)
+        if st and len(raw) == 8 * 8 * 3:
+            if st["thumb"] and max(abs(a - b) for a, b in zip(raw, st["thumb"])) >= MOVED:
+                st["moved"] = time.time()
+            st["thumb"] = raw
         return no_signal_pattern(raw)
+
+    async def _peak(self, pid) -> float | None:
+        """Loudest level in 2 s of this port's sound (dB), or None when it can't be measured."""
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-rtsp_transport", "tcp",
+            "-i", f"{GO2RTC_RTSP}/{stream_names(pid)[0]}?audio=opus", "-t", "2", "-vn", "-af", "volumedetect", "-f", "null", "-",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            _, err = await asyncio.wait_for(proc.communicate(), 15)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        return peak_db(err.decode(errors="replace"))
+
+    def note_sound(self, pid, peak, now):
+        """Count one sound check. Unknown levels and still pictures change nothing."""
+        st = self.s.get(pid)
+        if not st or peak is None or not st["signal"]:
+            return
+        if peak > SILENCE_DB:
+            if st["quiet"] >= SILENT_CHECKS:
+                log.info("port %s: sound back", pid)
+            st["quiet"] = 0
+        elif now - st["moved"] < SOUND_EVERY:
+            st["quiet"] += 1
+            if st["quiet"] == SILENT_CHECKS:
+                log.warning("port %s: picture but no sound; the capture card may need unplugging", pid)
+
+    async def check_sound(self, app):
+        with_audio = {d["usb"] for d in list_capture_devices() if d.get("audio")}
+        for p in app["db"].ports():
+            if p["usb"] in with_audio and self.s.get(p["id"], {}).get("signal"):
+                self.note_sound(p["id"], await self._peak(p["id"]), time.time())
+
+    async def run_sound(self, app):
+        while True:
+            await asyncio.sleep(SOUND_EVERY)
+            try:
+                await self.check_sound(app)
+            except Exception as e:  # noqa: BLE001
+                log.warning("sound check: %s", e)
 
     async def check(self, app):
         ports = app["db"].ports()
@@ -1396,12 +1459,13 @@ class SignalWatch:
             if pid not in {p["id"] for p in ports}:
                 del self.s[pid]
         for p in ports:
+            st = self.s.setdefault(p["id"], {"signal": True, "since": now, "reason": "", "bad": 0,
+                                             "thumb": b"", "moved": 0, "quiet": 0})
             reason = "unplugged" if p["usb"] not in plugged else await self._flat(app["http"], p["id"])
-            st = self.s.setdefault(p["id"], {"signal": True, "since": now, "reason": "", "bad": 0})
             if reason:
                 st["bad"] += 1
                 if st["signal"] and (st["bad"] >= SIGNAL_LOST_AFTER or reason == "unplugged"):
-                    st.update(signal=False, since=now, reason=reason)
+                    st.update(signal=False, since=now, reason=reason, quiet=0)
                     log.info("port %s: no signal (%s)", p["id"], reason)
             else:
                 st["bad"] = 0
@@ -1714,6 +1778,7 @@ async def on_startup(app):
     app["go2rtc_sync"] = asyncio.create_task(_startup_sync(app))
     app["reaper"] = asyncio.create_task(viewers.reaper())
     app["signals"] = asyncio.create_task(signals.run(app))
+    app["sound_watch"] = asyncio.create_task(signals.run_sound(app))
 
 
 async def on_cleanup(app):

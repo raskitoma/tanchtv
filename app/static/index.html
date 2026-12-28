@@ -396,6 +396,11 @@
     <button class="btn small accent" id="bannerPair">Pair now</button>
   </div>
 
+  <div class="banner" id="soundBanner" role="status" hidden>
+    <span></span>
+    <button class="btn small" id="soundBannerClose" type="button">Dismiss</button>
+  </div>
+
   <section class="rmode" id="rmode" hidden aria-label="Remote control">
     <div class="rm-top">
       <span class="chip" id="chipFollow" title="Which TV this phone controls"><i></i><span>Following your screen</span></span>
@@ -1098,7 +1103,7 @@ function setPort(id) {
   if (!p || (curPort && p.id === curPort.id)) return;
   curPort = p; store.set('tanchtv.port', String(p.id));
   renderPortSel(); renderApps(); applyUnsupported(curPort.unsupported);
-  lastStatus = {}; $('slate').hidden = true;
+  lastStatus = {}; $('slate').hidden = true; $('soundBanner').hidden = true;
   if (!player.stopped) { player.src = wsUrl(); player.restart(); showConnecting(true, `Switching to ${p.name}`); }
   refresh(); sendStatus();
 }
@@ -1663,13 +1668,23 @@ function showSlate(s) {
   $('slate').hidden = !off;
   if (off) $('slateSub').textContent = s.signal_reason === 'unplugged' ? `No signal · ${curPort.name} · capture card unplugged` : `No signal · ${curPort.name}`;
 }
+// Picture but no sound for minutes: the capture card has probably hung. Dismissing hides it until sound returns.
+const soundDismissed = new Set();
+function showSoundBanner(s) {
+  const on = !!curPort && !!s && !!s.no_sound;
+  if (curPort && s && !on) soundDismissed.delete(curPort.id);
+  $('soundBanner').hidden = !on || soundDismissed.has(curPort.id);
+  if (on) $('soundBanner').querySelector('span').textContent =
+    `No sound from “${curPort.name}” for a few minutes. If something is playing, unplug its capture card completely (HDMI and USB), then plug it back into the same USB port.`;
+}
+$('soundBannerClose').onclick = () => { if (curPort) soundDismissed.add(curPort.id); $('soundBanner').hidden = true; };
 async function refresh() {
-  if (!curPort) { $('slate').hidden = true; return; }
+  if (!curPort) { $('slate').hidden = true; showSoundBanner(null); return; }
   const forPort = curPort.id;
   try {
     const s = await getJSON(portUrl('/status'));
     if (!curPort || curPort.id !== forPort) return;           // switched ports meanwhile
-    showSlate(s);
+    showSlate(s); showSoundBanner(s);
     if (!canControl) return;
     lastStatus = s;
     chip('chipRemote', ...(REMOTE_TXT[s.remote] || ['', 'Remote: ' + s.remote]));

@@ -114,6 +114,9 @@ pages automatically, but a page kept open across several deploys runs its old co
 - **MS2109 cards**: identical vendor/product/serial, so identify by USB path; 1080p only as MJPEG,
   30 fps max; with no HDMI input they keep sending frames: one sends flat black, another its own
   colour bars (see `no_signal_pattern`). Audio is a separate ALSA card on the same USB device.
+- **MS2109 hang**: a card can keep sending the picture but only digital silence. Resetting or disabling its USB
+  port in software doesn't help; unplugging it completely (HDMI and USB) does. `SignalWatch.run_sound` measures 2 s of
+  sound every 30 s and sets `no_sound` in the port status after ~5 min of silence with a moving picture (`#soundBanner`).
 - **Audio**: `aresample=async=1` in `capture.sh` is essential; without it WebRTC sounds robotic.
 - **go2rtc**: its MPEG-TS has no PCR (VLC drifts ~10 s behind), so VLC links remux with ffmpeg
   (`-pcr_period 20`); its RTSP AAC track sends nothing, so VLC links take Opus and convert to AAC.

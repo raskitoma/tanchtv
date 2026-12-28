@@ -50,6 +50,8 @@ Prefer to do it yourself? See [Manual installation](#manual-installation).
   leveling, bass, treble), fullscreen (including iPhone), keyboard shortcuts.
 - **No-signal test card**: when a box is off or asleep, viewers see colour bars with the
   owner's photo and the TanchTV logo instead of a black or frozen picture.
+- **No-sound warning**: if a capture card hangs and sends a moving picture but no sound for about five
+  minutes, the page says so and how to fix it (unplug the card completely, then plug it back in).
 
 ![No-signal test card](docs/screenshots/no-signal.png)
 
